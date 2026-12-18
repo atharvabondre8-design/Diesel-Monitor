@@ -1,0 +1,6 @@
+{
+  "name": "School Bus Diesel Monitor",
+  "description": "A school bus diesel monitoring and audit system with local SQLite storage, custom charts, comparative reports, and permanent audit trails.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
