@@ -1,63 +1,95 @@
 package com.example.data
 
-import androidx.room.Entity
-import androidx.room.PrimaryKey
+import androidx.annotation.Keep
+import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.PropertyName
 
-@Entity(tableName = "buses")
+@Keep
+@IgnoreExtraProperties
 data class Bus(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val busNumber: String,
-    val registrationNumber: String,
-    val route: String,
-    val driverName: String,
-    val driverMobile: String,
-    val capacity: Int,
+    @DocumentId val id: String = "",
+    val schoolId: String = "",
+    val busNumber: String = "",
+    val registrationNumber: String = "",
+    val route: String = "",
+    val driverName: String = "",
+    val driverMobile: String = "",
+    val capacity: Int = 40,
+    @get:PropertyName("isActive")
+    @PropertyName("isActive")
     val isActive: Boolean = true
 )
 
-@Entity(tableName = "users")
+@Keep
+@IgnoreExtraProperties
 data class User(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val userName: String,
-    val mobileNumber: String,
-    val email: String,
-    val role: String, // "Admin" or "Operator"
-    val passwordHash: String,
+    @DocumentId val id: String = "",
+    val userName: String = "",
+    val mobileNumber: String = "",
+    val loginId: String = "",
+    val email: String = "",
+    val role: String = ROLE_OPERATOR,
+    @get:PropertyName("isActive")
+    @PropertyName("isActive")
     val isActive: Boolean = true,
-    val schoolId: String? = null,
+    val schoolId: String = "",
     val ownerId: String? = null,
-    val employeeId: String? = null
-)
+    val employeeId: String? = null,
+    val createdAt: Long = 0L
+) {
+    companion object {
+        const val ROLE_OWNER = "Owner"
+        const val ROLE_OPERATOR = "Operator"
+    }
+}
 
-@Entity(tableName = "diesel_entries")
+@Keep
+@IgnoreExtraProperties
 data class DieselEntry(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val entryDate: String, // YYYY-MM-DD
-    val entryTime: String, // HH:MM
-    val timestamp: Long, // epoch millis
-    val busNumber: String,
-    val driverName: String,
-    val dieselFilled: Double, // Litres
-    val amountPaid: Double,
-    val dieselRate: Double,
-    val odometerReading: Double,
-    val petrolPumpName: String,
-    val billNumber: String,
-    val remarks: String,
-    val createdBy: String,
+    @DocumentId val id: String = "",
+    val schoolId: String = "",
+    val entryDate: String = "", // YYYY-MM-DD
+    val entryTime: String = "", // HH:MM
+    val timestamp: Long = 0L, // epoch millis
+    val busNumber: String = "",
+    val driverName: String = "",
+    val dieselFilled: Double = 0.0, // Litres
+    val amountPaid: Double = 0.0,
+    val dieselRate: Double = 0.0,
+    val odometerReading: Double = 0.0,
+    val petrolPumpName: String = "",
+    val billNumber: String = "",
+    val remarks: String = "",
+    val createdBy: String = "", // Login ID of creator
+    val createdByUid: String = "", // Firebase Auth UID of creator
     val gpsLocation: String? = null,
+    @get:PropertyName("isSoftDeleted")
+    @PropertyName("isSoftDeleted")
     val isSoftDeleted: Boolean = false,
+    @get:PropertyName("isLocked")
+    @PropertyName("isLocked")
     val isLocked: Boolean = false
 )
 
-@Entity(tableName = "audit_logs")
+@Keep
+@IgnoreExtraProperties
 data class AuditLog(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val entryId: Long,
-    val editedBy: String,
-    val timestamp: Long, // epoch millis
-    val device: String,
-    val previousValues: String,
-    val newValues: String,
-    val reason: String
+    @DocumentId val id: String = "",
+    val schoolId: String = "",
+    val entryId: String = "",
+    val editedBy: String = "",
+    val editedByUid: String = "",
+    val timestamp: Long = 0L, // epoch millis
+    val device: String = "",
+    val previousValues: String = "",
+    val newValues: String = "",
+    val reason: String = ""
 )
+
+sealed class SetupStatus {
+    object Checking : SetupStatus()
+    object SetupRequired : SetupStatus()
+    object Ready : SetupStatus()
+    data class Error(val message: String) : SetupStatus()
+}

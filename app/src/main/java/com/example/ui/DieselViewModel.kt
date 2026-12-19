@@ -1,10 +1,11 @@
 package com.example.ui
 
-import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -20,6 +21,16 @@ data class SystemNotification(
 
 class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
+    val isFirebaseConfigured: Boolean
+        get() = repository.isFirebaseConfigured
+
+    // Setup State
+    private val _setupStatus = MutableStateFlow<SetupStatus>(
+        if (repository.isFirebaseConfigured) SetupStatus.Checking
+        else SetupStatus.Error(AppRepository.NOT_CONFIGURED_MESSAGE)
+    )
+    val setupStatus: StateFlow<SetupStatus> = _setupStatus.asStateFlow()
+
     // Authentication State
     private val _currentUser = MutableStateFlow<User?>(null)
     val currentUser: StateFlow<User?> = _currentUser.asStateFlow()
@@ -27,116 +38,372 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
     private val _authError = MutableStateFlow<String?>(null)
     val authError: StateFlow<String?> = _authError.asStateFlow()
 
-    // Master Data Flows
-    val buses: StateFlow<List<Bus>> = repository.allBuses
+    private val _isLoading = MutableStateFlow(false)
+    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError: StateFlow<String?> = _syncError.asStateFlow()
+
+    // Real-time Master Data StateFlows (synced from Cloud Firestore)
+    private val _buses = MutableStateFlow<List<Bus>>(emptyList())
+    val buses: StateFlow<List<Bus>> = _buses.asStateFlow()
+
+    val activeBuses: StateFlow<List<Bus>> = _buses
+        .map { list -> list.filter { it.isActive } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val activeBuses: StateFlow<List<Bus>> = repository.activeBuses
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val _users = MutableStateFlow<List<User>>(emptyList())
+    val users: StateFlow<List<User>> = _users.asStateFlow()
 
-    val users: StateFlow<List<User>> = repository.allUsers
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val _isUsersLoaded = MutableStateFlow(false)
+    val isUsersLoaded: StateFlow<Boolean> = _isUsersLoaded.asStateFlow()
 
-    val entries: StateFlow<List<DieselEntry>> = repository.allEntries
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val _entries = MutableStateFlow<List<DieselEntry>>(emptyList())
+    val entries: StateFlow<List<DieselEntry>> = _entries.asStateFlow()
 
-    val auditLogs: StateFlow<List<AuditLog>> = repository.allAuditLogs
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val _auditLogs = MutableStateFlow<List<AuditLog>>(emptyList())
+    val auditLogs: StateFlow<List<AuditLog>> = _auditLogs.asStateFlow()
 
     // UI state notifications
     private val _notifications = MutableStateFlow<List<SystemNotification>>(emptyList())
     val notifications: StateFlow<List<SystemNotification>> = _notifications.asStateFlow()
 
+    private var listenerJobs: MutableList<Job> = mutableListOf()
+
     init {
-        // Automatically check for anomalies / generate warnings reactive to entries
         viewModelScope.launch {
-            combine(entries, auditLogs) { entriesList, logsList ->
+            combine(_entries, _auditLogs) { entriesList, logsList ->
                 generateNotifications(entriesList, logsList)
             }.collect { generated ->
                 _notifications.value = generated
             }
         }
+
+        if (repository.isFirebaseConfigured) {
+            initializeSessionAndSetup()
+        }
+    }
+
+    private fun initializeSessionAndSetup() {
+        viewModelScope.launch {
+            _setupStatus.value = SetupStatus.Checking
+            val status = repository.checkOwnerSetupStatus()
+            _setupStatus.value = status
+
+            if (repository.getCurrentAuthUid() != null) {
+                _isLoading.value = true
+                val profileResult = repository.loadCurrentUserProfile()
+                _isLoading.value = false
+                profileResult.onSuccess { user ->
+                    if (user != null) {
+                        _currentUser.value = user
+                        _authError.value = null
+                        attachListeners(user)
+                    }
+                }.onFailure { err ->
+                    _currentUser.value = null
+                    _authError.value = err.message
+                }
+            }
+        }
+    }
+
+    fun refreshSetupStatus() {
+        if (!repository.isFirebaseConfigured) {
+            _setupStatus.value = SetupStatus.Error(AppRepository.NOT_CONFIGURED_MESSAGE)
+            return
+        }
+        viewModelScope.launch {
+            _setupStatus.value = SetupStatus.Checking
+            _setupStatus.value = repository.checkOwnerSetupStatus()
+        }
+    }
+
+    private fun attachListeners(user: User) {
+        cancelListeners()
+        _syncError.value = null
+        _isUsersLoaded.value = false
+
+        val schoolId = user.schoolId
+        val isOwner = AuthUtils.isOwnerRole(user.role)
+
+        // Watch own profile so deactivation/deletion on another device kicks user out live
+        listenerJobs += viewModelScope.launch {
+            repository.observeCurrentUserProfile(user.id)
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    _syncError.value = AuthUtils.mapAuthError(e)
+                }
+                .collect { liveProfile ->
+                    if (liveProfile == null) {
+                        performLocalSignOut("Your account was removed by the Owner.")
+                    } else if (!liveProfile.isActive) {
+                        performLocalSignOut("Your account has been deactivated by the Owner.")
+                    } else {
+                        _currentUser.value = liveProfile
+                    }
+                }
+        }
+
+        // Buses synced for both Owner and Operator (Operator needs bus list for fuel entry dropdown)
+        listenerJobs += viewModelScope.launch {
+            repository.observeBuses(schoolId)
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    _syncError.value = AuthUtils.mapAuthError(e)
+                }
+                .collect { _buses.value = it }
+        }
+
+        // Diesel entries synced in real time for both Owner and Operator
+        listenerJobs += viewModelScope.launch {
+            repository.observeEntries(schoolId)
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    _syncError.value = AuthUtils.mapAuthError(e)
+                }
+                .collect { _entries.value = it }
+        }
+
+        // Only Owner can read all school users and audit logs
+        if (isOwner) {
+            listenerJobs += viewModelScope.launch {
+                repository.observeUsers(schoolId)
+                    .catch { e ->
+                        if (e is CancellationException) throw e
+                        _syncError.value = AuthUtils.mapAuthError(e)
+                        _isUsersLoaded.value = true
+                    }
+                    .collect {
+                        _users.value = it
+                        _isUsersLoaded.value = true
+                    }
+            }
+
+            listenerJobs += viewModelScope.launch {
+                repository.observeAuditLogs(schoolId)
+                    .catch { e ->
+                        if (e is CancellationException) throw e
+                        _syncError.value = AuthUtils.mapAuthError(e)
+                    }
+                    .collect { _auditLogs.value = it }
+            }
+        } else {
+            _users.value = emptyList()
+            _auditLogs.value = emptyList()
+            _isUsersLoaded.value = true
+        }
+    }
+
+    private fun cancelListeners() {
+        listenerJobs.forEach { it.cancel() }
+        listenerJobs.clear()
+    }
+
+    private fun performLocalSignOut(message: String? = null) {
+        cancelListeners()
+        repository.signOut()
+        _currentUser.value = null
+        _buses.value = emptyList()
+        _users.value = emptyList()
+        _entries.value = emptyList()
+        _auditLogs.value = emptyList()
+        _isUsersLoaded.value = false
+        _syncError.value = null
+        _authError.value = message
     }
 
     // --- Authentication ---
-    fun login(email: String, password: String, onSuccess: () -> Unit) {
+    fun login(loginId: String, password: String, onSuccess: () -> Unit) {
+        val idError = AuthUtils.validateLoginId(loginId)
+        if (idError != null) {
+            _authError.value = idError
+            return
+        }
+        if (password.isBlank()) {
+            _authError.value = "Please enter your password."
+            return
+        }
+
         viewModelScope.launch {
-            val user = repository.getUserByEmail(email.trim())
-            if (user != null && user.isActive && user.passwordHash == password) {
+            _isLoading.value = true
+            _authError.value = null
+            val result = repository.signIn(loginId, password)
+            _isLoading.value = false
+
+            result.onSuccess { user ->
                 _currentUser.value = user
-                _authError.value = null
+                _setupStatus.value = SetupStatus.Ready
+                attachListeners(user)
                 onSuccess()
-            } else if (user != null && !user.isActive) {
-                _authError.value = "User is inactive. Please contact administrator."
-            } else {
-                _authError.value = "Invalid email or password."
+            }.onFailure { err ->
+                _authError.value = err.message ?: "Login failed. Please try again."
             }
         }
     }
 
     fun logout() {
-        _currentUser.value = null
+        performLocalSignOut(null)
     }
 
     fun clearAuthError() {
         _authError.value = null
     }
 
-    // --- Bus Master Operations ---
-    fun addBus(bus: Bus) {
-        viewModelScope.launch {
-            repository.insertBus(bus)
-        }
+    fun clearSyncError() {
+        _syncError.value = null
     }
 
-    fun updateBus(bus: Bus) {
-        viewModelScope.launch {
-            repository.updateBus(bus)
+    // --- First-Time Owner Setup ---
+    fun registerOwner(
+        userName: String,
+        mobileNumber: String,
+        loginId: String,
+        password: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val idError = AuthUtils.validateLoginId(loginId)
+        if (idError != null) {
+            onError(idError)
+            return
         }
-    }
-
-    fun deleteBus(bus: Bus) {
-        viewModelScope.launch {
-            repository.deleteBus(bus)
+        if (password.length < AuthUtils.MIN_PASSWORD_LENGTH) {
+            onError("Password must be at least ${AuthUtils.MIN_PASSWORD_LENGTH} characters.")
+            return
         }
-    }
 
-    // --- User Master Operations ---
-    fun addUser(user: User) {
         viewModelScope.launch {
-            repository.insertUser(user)
-        }
-    }
+            _isLoading.value = true
+            val result = repository.registerFirstOwner(
+                userName = userName,
+                mobileNumber = mobileNumber,
+                loginIdInput = loginId,
+                password = password
+            )
+            _isLoading.value = false
 
-    fun registerOwner(user: User, onSuccess: () -> Unit, onError: (String) -> Unit) {
-        viewModelScope.launch {
-            val existing = repository.getUserByEmail(user.email.trim())
-            if (existing != null) {
-                onError("Email already registered. Please login or use a different email.")
-            } else {
-                val schoolId = "SCH-" + java.util.UUID.randomUUID().toString().substring(0, 6).uppercase()
-                val ownerId = "OWN-" + java.util.UUID.randomUUID().toString().substring(0, 6).uppercase()
-                val updatedUser = user.copy(
-                    schoolId = schoolId,
-                    ownerId = ownerId
-                )
-                repository.insertUser(updatedUser)
-                _currentUser.value = updatedUser
+            result.onSuccess { owner ->
+                _currentUser.value = owner
+                _setupStatus.value = SetupStatus.Ready
                 _authError.value = null
+                attachListeners(owner)
                 onSuccess()
+            }.onFailure { err ->
+                val message = err.message ?: "Failed to create Owner account."
+                _authError.value = message
+                onError(message)
             }
         }
     }
 
-    fun updateUser(user: User) {
+    // --- Operator User Operations (Owner Only) ---
+    fun createOperator(
+        userName: String,
+        mobileNumber: String,
+        loginId: String,
+        password: String,
+        employeeId: String?,
+        isActive: Boolean = true,
+        onSuccess: (User) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val owner = _currentUser.value
+        if (owner == null || !AuthUtils.isOwnerRole(owner.role)) {
+            onError("Only the Owner can create Operator accounts.")
+            return
+        }
+        val idError = AuthUtils.validateLoginId(loginId)
+        if (idError != null) {
+            onError(idError)
+            return
+        }
+        if (password.length < AuthUtils.MIN_PASSWORD_LENGTH) {
+            onError("Password must be at least ${AuthUtils.MIN_PASSWORD_LENGTH} characters.")
+            return
+        }
+
         viewModelScope.launch {
-            repository.updateUser(user)
+            _isLoading.value = true
+            val result = repository.createOperatorAccount(
+                ownerSchoolId = owner.schoolId,
+                userName = userName,
+                mobileNumber = mobileNumber,
+                loginIdInput = loginId,
+                password = password,
+                employeeId = employeeId,
+                isActive = isActive
+            )
+            _isLoading.value = false
+
+            result.onSuccess { newOp ->
+                onSuccess(newOp)
+            }.onFailure { err ->
+                onError(err.message ?: "Failed to create Operator account.")
+            }
         }
     }
 
-    fun deleteUser(user: User) {
+    fun updateUser(user: User, onComplete: ((String?) -> Unit)? = null) {
+        val owner = _currentUser.value
+        if (owner == null || !AuthUtils.isOwnerRole(owner.role)) {
+            onComplete?.invoke("Only the Owner can update user accounts.")
+            return
+        }
         viewModelScope.launch {
-            repository.deleteUser(user)
+            val result = repository.updateUser(user)
+            result.onSuccess { onComplete?.invoke(null) }
+                .onFailure { onComplete?.invoke(it.message ?: "Failed to update user.") }
+        }
+    }
+
+    fun deleteUser(user: User, onComplete: ((String?) -> Unit)? = null) {
+        val owner = _currentUser.value
+        if (owner == null || !AuthUtils.isOwnerRole(owner.role)) {
+            onComplete?.invoke("Only the Owner can delete Operator accounts.")
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.deleteUserProfile(user)
+            result.onSuccess { onComplete?.invoke(null) }
+                .onFailure { onComplete?.invoke(it.message ?: "Failed to remove Operator.") }
+        }
+    }
+
+    // --- Bus Master Operations (Owner Only) ---
+    fun addBus(bus: Bus) {
+        val owner = _currentUser.value ?: return
+        if (!AuthUtils.isOwnerRole(owner.role)) {
+            _syncError.value = "Only the Owner can add buses."
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.insertBus(bus, owner.schoolId)
+            result.onFailure { _syncError.value = it.message }
+        }
+    }
+
+    fun updateBus(bus: Bus) {
+        val owner = _currentUser.value ?: return
+        if (!AuthUtils.isOwnerRole(owner.role)) {
+            _syncError.value = "Only the Owner can update buses."
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.updateBus(bus)
+            result.onFailure { _syncError.value = it.message }
+        }
+    }
+
+    fun deleteBus(bus: Bus) {
+        val owner = _currentUser.value ?: return
+        if (!AuthUtils.isOwnerRole(owner.role)) {
+            _syncError.value = "Only the Owner can delete buses."
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.deleteBus(bus)
+            result.onFailure { _syncError.value = it.message }
         }
     }
 
@@ -155,7 +422,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         remarks: String,
         gpsLocation: String? = null
     ): String? {
-        val creator = _currentUser.value?.email ?: "operator@school.com"
+        val user = _currentUser.value ?: return "You must be logged in to add entries."
 
         // Basic validation
         if (dieselFilled <= 0) return "Diesel quantity must be positive."
@@ -164,25 +431,37 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         if (odometerReading <= 0) return "Odometer reading must be positive."
         if (billNumber.isBlank()) return "Bill number is required."
 
+        val currentEntries = _entries.value
+
         // Check duplicate bill number
-        val billExists = repository.existsBillNumber(billNumber.trim())
+        val billExists = currentEntries.any {
+            !it.isSoftDeleted && it.billNumber.equals(billNumber.trim(), ignoreCase = true)
+        }
         if (billExists) {
             return "Warning: Bill number already exists! Please verify and enter a unique bill number."
         }
 
         // Check duplicate entry (same bus, same date, same odometer)
-        val duplicateExists = repository.existsDuplicateEntry(busNumber, entryDate, odometerReading)
+        val duplicateExists = currentEntries.any {
+            !it.isSoftDeleted &&
+                it.busNumber == busNumber &&
+                it.entryDate == entryDate &&
+                it.odometerReading == odometerReading
+        }
         if (duplicateExists) {
             return "Duplicate Entry Error: This bus already has an entry on this date with the same odometer reading."
         }
 
-        // Check odometer reading is not less than previous reading for same bus
-        val previous = repository.getPreviousEntryForBus(busNumber, odometerReading)
-        if (previous != null && odometerReading < previous.odometerReading) {
-            return "Data Integrity Error: Odometer reading ($odometerReading KM) cannot be less than previous reading (${previous.odometerReading} KM)."
+        // Check odometer reading is not less than highest recorded reading for same bus
+        val latestForBus = currentEntries
+            .filter { !it.isSoftDeleted && it.busNumber == busNumber }
+            .maxByOrNull { it.odometerReading }
+        if (latestForBus != null && odometerReading < latestForBus.odometerReading) {
+            return "Data Integrity Error: Odometer reading ($odometerReading KM) cannot be less than previous reading (${latestForBus.odometerReading} KM)."
         }
 
         val entry = DieselEntry(
+            schoolId = user.schoolId,
             entryDate = entryDate,
             entryTime = entryTime,
             timestamp = System.currentTimeMillis(),
@@ -193,14 +472,15 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             dieselRate = dieselRate,
             odometerReading = odometerReading,
             petrolPumpName = petrolPumpName,
-            billNumber = billNumber,
+            billNumber = billNumber.trim(),
             remarks = remarks,
-            createdBy = creator,
+            createdBy = user.loginId.ifBlank { AuthUtils.emailToLoginId(user.email) },
+            createdByUid = user.id,
             gpsLocation = gpsLocation
         )
 
-        repository.insertEntry(entry)
-        return null
+        val result = repository.insertEntry(entry)
+        return result.exceptionOrNull()?.message
     }
 
     suspend fun updateDieselEntry(
@@ -208,26 +488,31 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         updated: DieselEntry,
         reason: String
     ): String? {
-        val editor = _currentUser.value?.userName ?: "Admin"
+        val user = _currentUser.value ?: return "You must be logged in."
+        if (!AuthUtils.isOwnerRole(user.role)) {
+            return "Operators can only add and view diesel entries. Contact the Owner to request edits."
+        }
 
         if (updated.dieselFilled <= 0) return "Diesel quantity must be positive."
         if (updated.amountPaid <= 0) return "Amount paid must be positive."
         if (updated.odometerReading <= 0) return "Odometer reading must be positive."
         if (reason.isBlank()) return "Reason for edit is required."
 
-        // Check odometer
-        val previous = repository.getPreviousEntryForBus(updated.busNumber, updated.odometerReading)
-        if (previous != null && previous.id != original.id && updated.odometerReading < previous.odometerReading) {
+        val previous = _entries.value
+            .filter { !it.isSoftDeleted && it.busNumber == updated.busNumber && it.id != original.id && it.odometerReading < updated.odometerReading }
+            .maxByOrNull { it.odometerReading }
+        if (previous != null && updated.odometerReading < previous.odometerReading) {
             return "Data Integrity Error: Odometer reading cannot be less than previous reading (${previous.odometerReading} KM)."
         }
 
-        // Create audit trail
         val prevSummary = "Odo: ${original.odometerReading} KM, Diesel: ${original.dieselFilled} L, Rate: ${original.dieselRate}, Paid: ₹${original.amountPaid}, Pump: ${original.petrolPumpName}, Bill: ${original.billNumber}"
         val newSummary = "Odo: ${updated.odometerReading} KM, Diesel: ${updated.dieselFilled} L, Rate: ${updated.dieselRate}, Paid: ₹${updated.amountPaid}, Pump: ${updated.petrolPumpName}, Bill: ${updated.billNumber}"
 
         val auditLog = AuditLog(
+            schoolId = user.schoolId,
             entryId = original.id,
-            editedBy = editor,
+            editedBy = user.userName.ifBlank { user.loginId },
+            editedByUid = user.id,
             timestamp = System.currentTimeMillis(),
             device = android.os.Build.MODEL ?: "Android Device",
             previousValues = prevSummary,
@@ -235,24 +520,29 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             reason = reason
         )
 
-        repository.insertAuditLog(auditLog)
-        repository.updateEntry(updated)
-        return null
+        val logRes = repository.insertAuditLog(auditLog)
+        if (logRes.isFailure) return logRes.exceptionOrNull()?.message
+
+        val updateRes = repository.updateEntry(updated.copy(schoolId = user.schoolId))
+        return updateRes.exceptionOrNull()?.message
     }
 
     suspend fun deleteDieselEntry(entry: DieselEntry, reason: String): String? {
-        val editor = _currentUser.value?.userName ?: "Admin"
+        val user = _currentUser.value ?: return "You must be logged in."
+        if (!AuthUtils.isOwnerRole(user.role)) {
+            return "Only the Owner can delete diesel entries."
+        }
         if (reason.isBlank()) return "Reason for deletion is required."
 
-        // Soft delete: set flag and log audit trail
-        val updated = entry.copy(isSoftDeleted = true)
-        
+        val updated = entry.copy(isSoftDeleted = true, schoolId = user.schoolId)
         val prevSummary = "ACTIVE - Bill: ${entry.billNumber}, Bus: ${entry.busNumber}, Odo: ${entry.odometerReading} KM, Diesel: ${entry.dieselFilled} L"
         val newSummary = "SOFT DELETED"
 
         val auditLog = AuditLog(
+            schoolId = user.schoolId,
             entryId = entry.id,
-            editedBy = editor,
+            editedBy = user.userName.ifBlank { user.loginId },
+            editedByUid = user.id,
             timestamp = System.currentTimeMillis(),
             device = android.os.Build.MODEL ?: "Android Device",
             previousValues = prevSummary,
@@ -260,61 +550,35 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             reason = reason
         )
 
-        repository.insertAuditLog(auditLog)
-        repository.updateEntry(updated)
-        return null
+        val logRes = repository.insertAuditLog(auditLog)
+        if (logRes.isFailure) return logRes.exceptionOrNull()?.message
+
+        val updateRes = repository.updateEntry(updated)
+        return updateRes.exceptionOrNull()?.message
     }
 
     fun lockPreviousMonthData() {
+        val owner = _currentUser.value ?: return
+        if (!AuthUtils.isOwnerRole(owner.role)) return
         viewModelScope.launch {
-            // Lock all entries that belong to the previous month or older
             val calendar = Calendar.getInstance()
             val currentYear = calendar.get(Calendar.YEAR)
-            val currentMonth = calendar.get(Calendar.MONTH) + 1 // 1-indexed
+            val currentMonth = calendar.get(Calendar.MONTH) + 1
+            val currentMonthStr = String.format(Locale.US, "%04d-%02d", currentYear, currentMonth)
 
-            val currentMonthStr = String.format("%04d-%02d", currentYear, currentMonth)
-
-            val currentEntries = entries.value
-            currentEntries.forEach { entry ->
-                // Check if entryDate (YYYY-MM-DD) starts with currentMonthStr
-                if (!entry.entryDate.startsWith(currentMonthStr)) {
-                    if (!entry.isLocked) {
-                        repository.updateEntry(entry.copy(isLocked = true))
-                    }
+            _entries.value.forEach { entry ->
+                if (!entry.entryDate.startsWith(currentMonthStr) && !entry.isLocked) {
+                    repository.updateEntry(entry.copy(isLocked = true))
                 }
             }
         }
     }
 
-    // --- Dynamic Calculations Helper ---
-    // Calculates calculations for an entry compared to its previous entry
-    suspend fun getCalculationsForEntry(entry: DieselEntry): EntryCalculations {
-        val previous = repository.getPreviousEntryForBus(entry.busNumber, entry.odometerReading)
-        return if (previous != null) {
-            val distance = entry.odometerReading - previous.odometerReading
-            val mileage = if (entry.dieselFilled > 0) distance / entry.dieselFilled else 0.0
-            val costPerKm = if (distance > 0) entry.amountPaid / distance else 0.0
-            EntryCalculations(
-                distanceTravelled = distance,
-                mileage = mileage,
-                costPerKm = costPerKm,
-                hasPrevious = true
-            )
-        } else {
-            EntryCalculations(
-                distanceTravelled = 0.0,
-                mileage = 0.0,
-                costPerKm = 0.0,
-                hasPrevious = false
-            )
-        }
-    }
-
-    // Batch calculations for lists (fast calculations based on offline dataset)
-    fun getCalculationsList(allEntriesList: List<DieselEntry>): Map<Long, EntryCalculations> {
-        val result = mutableMapOf<Long, EntryCalculations>()
+    // Batch calculations for lists
+    fun getCalculationsList(allEntriesList: List<DieselEntry>): Map<String, EntryCalculations> {
+        val result = mutableMapOf<String, EntryCalculations>()
         val busGroups = allEntriesList.sortedBy { it.odometerReading }.groupBy { it.busNumber }
-        
+
         for ((_, busEntries) in busGroups) {
             for (i in busEntries.indices) {
                 val current = busEntries[i]
@@ -333,7 +597,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
     }
 
     // --- Alerts & System Anomaly Generation ---
-    private suspend fun generateNotifications(
+    private fun generateNotifications(
         entriesList: List<DieselEntry>,
         logsList: List<AuditLog>
     ): List<SystemNotification> {
@@ -342,9 +606,8 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val todayStr = dateFormat.format(calendar.time)
 
-        // 1. Check Missing Daily Entries (if no entry today)
         val enteredToday = entriesList.any { it.entryDate == todayStr }
-        if (!enteredToday && buses.value.isNotEmpty()) {
+        if (!enteredToday && _buses.value.isNotEmpty()) {
             alerts.add(
                 SystemNotification(
                     title = "Missing Daily Entries",
@@ -355,7 +618,6 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             )
         }
 
-        // 2. Audit notifications
         val sortedLogs = logsList.sortedByDescending { it.timestamp }
         for (log in sortedLogs.take(5)) {
             val logDate = SimpleDateFormat("dd-MMM-yyyy", Locale.US).format(Date(log.timestamp))
@@ -363,30 +625,27 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             alerts.add(
                 SystemNotification(
                     title = if (isDeletion) "Entry Deleted (Soft)" else "Diesel Entry Modified",
-                    message = "${log.editedBy} changed entry #${log.entryId}. Reason: ${log.reason}",
+                    message = "${log.editedBy} changed entry #${log.entryId.take(8)}. Reason: ${log.reason}",
                     date = logDate,
                     type = if (isDeletion) "error" else "warning"
                 )
             )
         }
 
-        // 3. Scan calculations for anomalies (mileage drop, duplicate fills)
         val calculationsMap = getCalculationsList(entriesList)
         val busDateCount = mutableMapOf<Pair<String, String>, Int>()
 
         for (entry in entriesList) {
-            // Count entries per bus per day
             val key = Pair(entry.busNumber, entry.entryDate)
             busDateCount[key] = (busDateCount[key] ?: 0) + 1
 
-            // Check mileage drops
             val calcs = calculationsMap[entry.id]
             if (calcs != null && calcs.hasPrevious) {
                 if (calcs.mileage < 4.0) {
                     alerts.add(
                         SystemNotification(
                             title = "Low Mileage Warning",
-                            message = "${entry.busNumber} fuel efficiency dropped to ${String.format("%.2f", calcs.mileage)} KM/L on ${entry.entryDate}.",
+                            message = "${entry.busNumber} fuel efficiency dropped to ${String.format(Locale.US, "%.2f", calcs.mileage)} KM/L on ${entry.entryDate}.",
                             date = entry.entryDate,
                             type = "warning"
                         )
@@ -396,7 +655,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
                     alerts.add(
                         SystemNotification(
                             title = "Unusual Fuel Efficiency",
-                            message = "${entry.busNumber} has unusually high mileage of ${String.format("%.2f", calcs.mileage)} KM/L on ${entry.entryDate}.",
+                            message = "${entry.busNumber} has unusually high mileage of ${String.format(Locale.US, "%.2f", calcs.mileage)} KM/L on ${entry.entryDate}.",
                             date = entry.entryDate,
                             type = "info"
                         )
@@ -405,7 +664,6 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             }
         }
 
-        // 4. Double filled twice on same day warning
         for ((busDate, count) in busDateCount) {
             if (count > 1) {
                 alerts.add(
@@ -420,6 +678,11 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         }
 
         return alerts.distinctBy { it.title + it.message }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        cancelListeners()
     }
 }
 

@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
-import com.example.data.AppDatabase
 import com.example.data.AppRepository
 import com.example.ui.DieselApp
 import com.example.ui.DieselViewModel
@@ -21,14 +20,8 @@ class MainActivity : ComponentActivity() {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
 
-    // Initialize Room Database, repositories, and ViewModel
-    val database = AppDatabase.getDatabase(applicationContext)
-    val repository = AppRepository(
-        busDao = database.busDao(),
-        userDao = database.userDao(),
-        dieselEntryDao = database.dieselEntryDao(),
-        auditLogDao = database.auditLogDao()
-    )
+    // Initialize Firebase-backed repository and ViewModel
+    val repository = AppRepository(applicationContext)
     val factory = DieselViewModelFactory(repository)
     val viewModel: DieselViewModel by viewModels { factory }
 

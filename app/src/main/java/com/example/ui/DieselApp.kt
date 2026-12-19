@@ -65,27 +65,54 @@ sealed class Screen {
 fun DieselApp(viewModel: DieselViewModel) {
     val context = LocalContext.current
     var currentScreen by remember { mutableStateOf<Screen>(Screen.Login) }
+    var userChoseLogin by remember { mutableStateOf(false) }
+
     val currentUser by viewModel.currentUser.collectAsState()
     val authError by viewModel.authError.collectAsState()
+    val isLoading by viewModel.isLoading.collectAsState()
+    val setupStatus by viewModel.setupStatus.collectAsState()
+    val isUsersLoaded by viewModel.isUsersLoaded.collectAsState()
+    val syncError by viewModel.syncError.collectAsState()
     val users by viewModel.users.collectAsState()
 
-    // Screen transition routing based on Auth
-    LaunchedEffect(currentUser, users) {
+    // Screen transition routing based on Firebase Auth & Setup status
+    LaunchedEffect(currentUser, users, isUsersLoaded, setupStatus, userChoseLogin) {
         if (currentUser == null) {
-            currentScreen = Screen.Login
+            if (setupStatus is SetupStatus.SetupRequired && !userChoseLogin) {
+                currentScreen = Screen.RegisterOwner
+            } else {
+                if (currentScreen != Screen.RegisterOwner) {
+                    currentScreen = Screen.Login
+                }
+            }
         } else {
-            if (currentUser?.role == "Admin") {
-                val hasActiveOperator = users.any { it.role == "Operator" && it.schoolId == currentUser?.schoolId && it.isActive }
-                if (!hasActiveOperator) {
-                    currentScreen = Screen.OnboardingCreateOperator
-                } else {
-                    if (currentScreen == Screen.Login || currentScreen == Screen.RegisterOwner) {
+            userChoseLogin = false
+            if (AuthUtils.isOwnerRole(currentUser?.role)) {
+                if (isUsersLoaded) {
+                    val hasActiveOperator = users.any {
+                        !AuthUtils.isOwnerRole(it.role) &&
+                            it.schoolId == currentUser?.schoolId &&
+                            it.isActive
+                    }
+                    if (!hasActiveOperator) {
+                        currentScreen = Screen.OnboardingCreateOperator
+                    } else if (currentScreen == Screen.Login || currentScreen == Screen.RegisterOwner) {
                         currentScreen = Screen.AdminDashboard
                     }
                 }
             } else {
-                currentScreen = Screen.OperatorDashboard
+                // Operators can only view their dashboard and add diesel entries
+                if (currentScreen != Screen.AddEditDieselEntry(null)) {
+                    currentScreen = Screen.OperatorDashboard
+                }
             }
+        }
+    }
+
+    LaunchedEffect(syncError) {
+        syncError?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            viewModel.clearSyncError()
         }
     }
 
@@ -104,19 +131,29 @@ fun DieselApp(viewModel: DieselViewModel) {
             when (targetScreen) {
                 is Screen.Login -> LoginScreen(
                     authError = authError,
-                    onLoginClick = { email, password ->
-                        viewModel.login(email, password) {
+                    onLoginClick = { loginId, password ->
+                        viewModel.login(loginId, password) {
                             Toast.makeText(context, "Login Successful!", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onClearError = { viewModel.clearAuthError() },
-                    onRegisterOwnerClick = { currentScreen = Screen.RegisterOwner }
+                    onRegisterOwnerClick = {
+                        userChoseLogin = false
+                        currentScreen = Screen.RegisterOwner
+                    },
+                    isLoading = isLoading,
+                    setupStatus = setupStatus,
+                    onRetrySetup = { viewModel.refreshSetupStatus() }
                 )
-                is Screen.RegisterOwner -> RegisterOwnerScreen(
+                is Screen.RegisterOwner -> FirstTimeOwnerSetupScreen(
                     viewModel = viewModel,
-                    onBack = { currentScreen = Screen.Login },
-                    onRegisterSuccess = {
-                        Toast.makeText(context, "Owner account registered successfully and logged in!", Toast.LENGTH_LONG).show()
+                    showBackButton = true,
+                    onGoToLogin = {
+                        userChoseLogin = true
+                        currentScreen = Screen.Login
+                    },
+                    onSetupSuccess = {
+                        Toast.makeText(context, "Owner account created and logged in!", Toast.LENGTH_LONG).show()
                     }
                 )
                 is Screen.OnboardingCreateOperator -> OnboardingCreateOperatorScreen(
@@ -131,14 +168,19 @@ fun DieselApp(viewModel: DieselViewModel) {
                 )
                 is Screen.OperatorDashboard -> OperatorDashboardScreen(
                     viewModel = viewModel,
-                    onNavigate = { currentScreen = it },
+                    onNavigate = { screen ->
+                        // Enforce Operator restrictions at navigation level too
+                        if (screen is Screen.AddEditDieselEntry && screen.entryToEdit == null) {
+                            currentScreen = screen
+                        }
+                    },
                     onLogout = { viewModel.logout() }
                 )
                 is Screen.AddEditDieselEntry -> AddEditDieselEntryScreen(
                     entryToEdit = targetScreen.entryToEdit,
                     viewModel = viewModel,
                     onBack = {
-                        currentScreen = if (currentUser?.role == "Admin") Screen.AdminDashboard else Screen.OperatorDashboard
+                        currentScreen = if (AuthUtils.isOwnerRole(currentUser?.role)) Screen.AdminDashboard else Screen.OperatorDashboard
                     }
                 )
                 is Screen.AddEditBus -> AddEditBusScreen(
@@ -185,9 +227,12 @@ fun LoginScreen(
     authError: String?,
     onLoginClick: (String, String) -> Unit,
     onClearError: () -> Unit,
-    onRegisterOwnerClick: () -> Unit
+    onRegisterOwnerClick: () -> Unit,
+    isLoading: Boolean = false,
+    setupStatus: SetupStatus = SetupStatus.SetupRequired,
+    onRetrySetup: () -> Unit = {}
 ) {
-    var email by remember { mutableStateOf("") }
+    var loginId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
 
     Column(
@@ -228,7 +273,36 @@ fun LoginScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        Spacer(modifier = Modifier.height(32.dp))
+        Spacer(modifier = Modifier.height(24.dp))
+
+        if (setupStatus is SetupStatus.Error) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 450.dp)
+                    .padding(bottom = 16.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Filled.CloudOff, contentDescription = "Connection status", tint = MaterialTheme.colorScheme.onErrorContainer)
+                        Text(
+                            text = setupStatus.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    TextButton(
+                        onClick = onRetrySetup,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Retry", color = MaterialTheme.colorScheme.onErrorContainer, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
 
         Card(
             modifier = Modifier
@@ -250,15 +324,22 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 OutlinedTextField(
-                    value = email,
-                    onValueChange = { email = it; onClearError() },
-                    label = { Text("Email Address") },
-                    leadingIcon = { Icon(Icons.Filled.Email, contentDescription = null) },
+                    value = loginId,
+                    onValueChange = { loginId = it; onClearError() },
+                    label = { Text("Login ID (e.g. owner)") },
+                    leadingIcon = { Icon(Icons.Filled.Badge, contentDescription = null) },
+                    supportingText = {
+                        if (loginId.isNotBlank()) {
+                            Text("Signs in as ${AuthUtils.loginIdToEmail(loginId)}")
+                        } else {
+                            Text("Enter your simple Login ID")
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("email_input"),
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email)
+                    enabled = !isLoading
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -273,7 +354,8 @@ fun LoginScreen(
                         .fillMaxWidth()
                         .testTag("password_input"),
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    enabled = !isLoading
                 )
 
                 if (authError != null) {
@@ -289,33 +371,47 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.height(24.dp))
 
                 Button(
-                    onClick = { onLoginClick(email, password) },
+                    onClick = { onLoginClick(loginId, password) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp)
                         .testTag("login_button"),
                     shape = RoundedCornerShape(12.dp),
+                    enabled = !isLoading && setupStatus !is SetupStatus.Checking,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary
                     )
                 ) {
-                    Text("Secure Log In")
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Signing In...")
+                    } else {
+                        Text("Secure Log In")
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                if (setupStatus !is SetupStatus.Ready) {
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedButton(
-                    onClick = onRegisterOwnerClick,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("register_owner_button"),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(imageVector = Icons.Filled.PersonAdd, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Create New Owner ID")
+                    OutlinedButton(
+                        onClick = onRegisterOwnerClick,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("register_owner_button"),
+                        shape = RoundedCornerShape(12.dp),
+                        enabled = !isLoading
+                    ) {
+                        Icon(imageVector = Icons.Filled.PersonAdd, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("First-Time Owner Setup")
+                    }
                 }
             }
         }
@@ -458,7 +554,7 @@ fun AdminDashboardScreen(
 fun OverviewTab(
     entries: List<DieselEntry>,
     buses: List<Bus>,
-    calculationsMap: Map<Long, EntryCalculations>,
+    calculationsMap: Map<String, EntryCalculations>,
     onNavigate: (Screen) -> Unit,
     viewModel: DieselViewModel
 ) {
@@ -1086,11 +1182,16 @@ fun OperatorDashboardScreen(
     val busesList by viewModel.buses.collectAsState()
     val calculationsMap = remember(entriesList) { viewModel.getCalculationsList(entriesList) }
 
-    // Operator can only view their own entered logs
+    // Operators can view their school's diesel entries and add new ones
     val currentUser by viewModel.currentUser.collectAsState()
     val ownEntries = remember(entriesList, currentUser) {
-        entriesList.filter { it.createdBy == currentUser?.email }
+        entriesList.filter {
+            it.createdByUid == currentUser?.id ||
+                it.createdBy.equals(currentUser?.loginId, ignoreCase = true) ||
+                it.createdBy.equals(currentUser?.email, ignoreCase = true)
+        }
     }
+    var viewingEntry by remember { mutableStateOf<DieselEntry?>(null) }
 
     Scaffold(
         topBar = {
@@ -1136,7 +1237,7 @@ fun OperatorDashboardScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "Authorized to log daily diesel data. Entries can be edited until locked or approved.",
+                        "Authorized to add and view daily diesel entries. Contact the Owner for edits or account changes.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Spacer(modifier = Modifier.height(12.dp))
@@ -1202,8 +1303,8 @@ fun OperatorDashboardScreen(
                                             Text("Locked", color = Color.White)
                                         }
                                     } else {
-                                        IconButton(onClick = { onNavigate(Screen.AddEditDieselEntry(entry)) }) {
-                                            Icon(Icons.Filled.Edit, contentDescription = "Edit Entry", tint = MaterialTheme.colorScheme.primary)
+                                        IconButton(onClick = { viewingEntry = entry }) {
+                                            Icon(Icons.Filled.Visibility, contentDescription = "View Entry", tint = MaterialTheme.colorScheme.primary)
                                         }
                                     }
                                 }
@@ -1239,6 +1340,32 @@ fun OperatorDashboardScreen(
             }
         }
     }
+
+    viewingEntry?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { viewingEntry = null },
+            title = { Text("${entry.busNumber} • Bill ${entry.billNumber}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Date: ${entry.entryDate} ${entry.entryTime}", style = MaterialTheme.typography.bodySmall)
+                    Text("Driver: ${entry.driverName}", style = MaterialTheme.typography.bodySmall)
+                    Text("Diesel Filled: ${entry.dieselFilled} L", style = MaterialTheme.typography.bodySmall)
+                    Text("Rate: ₹${entry.dieselRate}/L", style = MaterialTheme.typography.bodySmall)
+                    Text("Amount Paid: ₹${String.format(Locale.US, "%.2f", entry.amountPaid)}", style = MaterialTheme.typography.bodySmall)
+                    Text("Odometer: ${entry.odometerReading} KM", style = MaterialTheme.typography.bodySmall)
+                    Text("Petrol Pump: ${entry.petrolPumpName}", style = MaterialTheme.typography.bodySmall)
+                    if (entry.remarks.isNotBlank()) {
+                        Text("Remarks: ${entry.remarks}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewingEntry = null }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
 }
 
 // --- 7. ADD / EDIT DIESEL ENTRY SCREEN ---
@@ -1250,6 +1377,7 @@ fun AddEditDieselEntryScreen(
 ) {
     val coroutineScope = rememberCoroutineScope()
     val activeBuses by viewModel.activeBuses.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
     val context = LocalContext.current
 
     var editReason by remember { mutableStateOf("") }
@@ -1588,7 +1716,7 @@ fun AddEditDieselEntryScreen(
                 }
             }
 
-            if (entryToEdit != null) {
+            if (entryToEdit != null && AuthUtils.isOwnerRole(currentUser?.role)) {
                 Spacer(modifier = Modifier.height(24.dp))
                 Button(
                     onClick = {
@@ -1597,9 +1725,13 @@ fun AddEditDieselEntryScreen(
                             return@Button
                         }
                         coroutineScope.launch {
-                            viewModel.deleteDieselEntry(entryToEdit, editReason)
-                            Toast.makeText(context, "Record soft-deleted and archived successfully.", Toast.LENGTH_SHORT).show()
-                            onBack()
+                            val err = viewModel.deleteDieselEntry(entryToEdit, editReason)
+                            if (err != null) {
+                                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, "Record soft-deleted and archived successfully.", Toast.LENGTH_SHORT).show()
+                                onBack()
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -2126,7 +2258,7 @@ fun AuditLogsScreen(
                                     )
                                 }
                                 Text("Device: ${log.device}", fontSize = 11.sp, color = Color.Gray)
-                                Text("Linked Entry ID: #${log.entryId}", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("Linked Entry ID: #${log.entryId.take(8)}", fontSize = 11.sp, fontWeight = FontWeight.Bold)
 
                                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -2353,7 +2485,8 @@ fun AddEditBusScreen(
                         }
                         val cap = capacityStr.toIntOrNull() ?: 40
                         val bus = Bus(
-                            id = busToEdit?.id ?: 0,
+                            id = busToEdit?.id ?: "",
+                            schoolId = busToEdit?.schoolId ?: viewModel.currentUser.value?.schoolId.orEmpty(),
                             busNumber = busNumber,
                             registrationNumber = regNumber,
                             route = route,
@@ -2396,6 +2529,7 @@ fun UsersMasterListScreen(
     val users = remember(rawUsers, currentUser) {
         rawUsers.filter { it.schoolId == currentUser?.schoolId }
     }
+    var userPendingDelete by remember { mutableStateOf<User?>(null) }
 
     Scaffold(
         topBar = {
@@ -2433,7 +2567,9 @@ fun UsersMasterListScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                items(users) { u ->
+                items(users, key = { it.id.ifBlank { it.email } }) { u ->
+                    val roleLabel = AuthUtils.displayRole(u.role)
+                    val isOwner = AuthUtils.isOwnerRole(u.role)
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier
@@ -2444,13 +2580,18 @@ fun UsersMasterListScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(u.userName, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                                Text("Username: ${u.email}", style = MaterialTheme.typography.bodySmall)
+                                Text("Login ID: ${u.loginId.ifBlank { AuthUtils.emailToLoginId(u.email) }}", style = MaterialTheme.typography.bodySmall)
                                 Text("Phone: ${u.mobileNumber}", style = MaterialTheme.typography.bodySmall)
                                 if (!u.employeeId.isNullOrBlank()) {
                                     Text("Employee ID: ${u.employeeId}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("Role: ${u.role}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = if (u.role == "Admin") Color(0xFF7B1FA2) else Color(0xFF00796B))
+                                    Text(
+                                        "Role: $roleLabel",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isOwner) Color(0xFF7B1FA2) else Color(0xFF00796B)
+                                    )
                                     Text(
                                         text = if (u.isActive) "Active" else "Inactive",
                                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
@@ -2462,14 +2603,9 @@ fun UsersMasterListScreen(
                                 IconButton(onClick = { onNavigate(Screen.AddEditUser(u)) }) {
                                     Icon(Icons.Filled.Edit, contentDescription = "Edit User", tint = MaterialTheme.colorScheme.primary)
                                 }
-                                if (u.id != currentUser?.id) {
-                                    IconButton(
-                                        onClick = {
-                                            viewModel.deleteUser(u)
-                                            Toast.makeText(context, "User deleted successfully", Toast.LENGTH_SHORT).show()
-                                        }
-                                    ) {
-                                        Icon(Icons.Filled.Delete, contentDescription = "Delete User", tint = MaterialTheme.colorScheme.error)
+                                if (!isOwner && u.id != currentUser?.id) {
+                                    IconButton(onClick = { userPendingDelete = u }) {
+                                        Icon(Icons.Filled.Delete, contentDescription = "Delete Operator", tint = MaterialTheme.colorScheme.error)
                                     }
                                 }
                             }
@@ -2478,6 +2614,39 @@ fun UsersMasterListScreen(
                 }
             }
         }
+    }
+
+    userPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { userPendingDelete = null },
+            title = { Text("Remove Operator?") },
+            text = {
+                Text(
+                    "Removing ${target.userName} (${target.loginId}) will immediately revoke their access to log in and sync data on all devices.\n\nNote: To also remove the underlying email credential, delete it in Firebase Console → Authentication."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteUser(target) { err ->
+                            if (err != null) {
+                                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, "Operator removed successfully.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        userPendingDelete = null
+                    }
+                ) {
+                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { userPendingDelete = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -2489,17 +2658,23 @@ fun AddEditUserScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val isLoading by viewModel.isLoading.collectAsState()
+    val isEditing = userToEdit != null
+
     var userName by remember { mutableStateOf(userToEdit?.userName ?: "") }
     var mobileNumber by remember { mutableStateOf(userToEdit?.mobileNumber ?: "") }
-    var email by remember { mutableStateOf(userToEdit?.email ?: "") }
-    var password by remember { mutableStateOf(userToEdit?.passwordHash ?: "") }
-    var role by remember { mutableStateOf(userToEdit?.role ?: "Operator") }
+    var loginId by remember {
+        mutableStateOf(
+            userToEdit?.loginId?.ifBlank { AuthUtils.emailToLoginId(userToEdit.email) } ?: ""
+        )
+    }
+    var password by remember { mutableStateOf("") }
     var isActive by remember { mutableStateOf(userToEdit?.isActive ?: true) }
     var employeeId by remember { mutableStateOf(userToEdit?.employeeId ?: "") }
 
     // Error states
     var nameError by remember { mutableStateOf<String?>(null) }
-    var emailError by remember { mutableStateOf<String?>(null) }
+    var loginIdError by remember { mutableStateOf<String?>(null) }
     var phoneError by remember { mutableStateOf<String?>(null) }
     var passwordError by remember { mutableStateOf<String?>(null) }
     var generalError by remember { mutableStateOf<String?>(null) }
@@ -2510,7 +2685,7 @@ fun AddEditUserScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (userToEdit == null) "Create System User" else "Edit System User") },
+                title = { Text(if (!isEditing) "Create Operator Account" else "Edit User Account") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -2528,6 +2703,7 @@ fun AddEditUserScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -2560,7 +2736,7 @@ fun AddEditUserScreen(
                             color = Color(0xFF1B5E20)
                         )
                         Text(
-                            text = "The system user account has been successfully saved in the database.",
+                            text = "This Operator can now sign in from any device using their Login ID and password.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Color(0xFF2E7D32),
                             textAlign = TextAlign.Center
@@ -2572,17 +2748,14 @@ fun AddEditUserScreen(
 
                 Button(
                     onClick = {
-                        // Reset form fields to add another
                         userName = ""
                         mobileNumber = ""
-                        email = ""
+                        loginId = ""
                         password = ""
-                        role = "Operator"
                         isActive = true
                         employeeId = ""
-                        // Reset errors
                         nameError = null
-                        emailError = null
+                        loginIdError = null
                         phoneError = null
                         passwordError = null
                         generalError = null
@@ -2620,80 +2793,108 @@ fun AddEditUserScreen(
 
                 OutlinedTextField(
                     value = userName,
-                    onValueChange = { 
-                        userName = it 
+                    onValueChange = {
+                        userName = it
                         if (nameError != null) nameError = null
                     },
                     label = { Text("Display Name (Full Name)") },
                     isError = nameError != null,
                     supportingText = nameError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
-                    modifier = Modifier.fillMaxWidth().testTag("add_user_name_input")
+                    modifier = Modifier.fillMaxWidth().testTag("add_user_name_input"),
+                    singleLine = true,
+                    enabled = !isLoading
                 )
 
                 OutlinedTextField(
-                    value = email,
-                    onValueChange = { 
-                        email = it 
-                        if (emailError != null) emailError = null
+                    value = loginId,
+                    onValueChange = {
+                        loginId = it
+                        if (loginIdError != null) loginIdError = null
                     },
-                    label = { Text("Login Username / Email") },
-                    isError = emailError != null,
-                    supportingText = emailError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
-                    modifier = Modifier.fillMaxWidth().testTag("add_user_email_input")
+                    label = { Text("Login ID (e.g. op1)") },
+                    readOnly = isEditing,
+                    enabled = !isLoading && !isEditing,
+                    isError = loginIdError != null,
+                    supportingText = {
+                        val preview = AuthUtils.loginIdToEmail(loginId.ifBlank { "op1" })
+                        Text(loginIdError ?: "Firebase Auth ID: $preview")
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("add_user_email_input"),
+                    singleLine = true
                 )
 
                 OutlinedTextField(
                     value = mobileNumber,
-                    onValueChange = { 
-                        mobileNumber = it 
+                    onValueChange = {
+                        mobileNumber = it
                         if (phoneError != null) phoneError = null
                     },
                     label = { Text("Phone Number") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     isError = phoneError != null,
                     supportingText = phoneError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
-                    modifier = Modifier.fillMaxWidth().testTag("add_user_phone_input")
+                    modifier = Modifier.fillMaxWidth().testTag("add_user_phone_input"),
+                    singleLine = true,
+                    enabled = !isLoading
                 )
 
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { 
-                        password = it 
-                        if (passwordError != null) passwordError = null
-                    },
-                    label = { Text("Secure Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    isError = passwordError != null,
-                    supportingText = passwordError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
-                    modifier = Modifier.fillMaxWidth().testTag("add_user_password_input")
-                )
-
-                var expandedRole by remember { mutableStateOf(false) }
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    OutlinedTextField(
-                        value = role,
-                        onValueChange = {},
-                        label = { Text("System Role") },
-                        readOnly = true,
+                if (!isEditing) {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        trailingIcon = {
-                            IconButton(onClick = { expandedRole = true }) {
-                                Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
-                            }
-                        }
-                    )
-                    DropdownMenu(expanded = expandedRole, onDismissRequest = { expandedRole = false }, modifier = Modifier.fillMaxWidth()) {
-                        listOf("Admin", "Operator").forEach { r ->
-                            DropdownMenuItem(text = { Text(r) }, onClick = { role = r; expandedRole = false })
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = {
+                                password = it
+                                if (passwordError != null) passwordError = null
+                            },
+                            label = { Text("Password (min 6 chars)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            isError = passwordError != null,
+                            supportingText = passwordError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
+                            modifier = Modifier.weight(1f).testTag("add_user_password_input"),
+                            singleLine = true,
+                            enabled = !isLoading
+                        )
+                        Button(
+                            onClick = {
+                                val chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+                                password = (1..8).map { chars.random() }.joinToString("")
+                                passwordError = null
+                            },
+                            modifier = Modifier.height(56.dp),
+                            enabled = !isLoading
+                        ) {
+                            Text("Generate", fontSize = 12.sp)
                         }
                     }
+                } else {
+                    Text(
+                        text = "Passwords are managed securely by Firebase Authentication and are never stored in the database.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.Start)
+                    )
                 }
+
+                OutlinedTextField(
+                    value = AuthUtils.displayRole(userToEdit?.role ?: User.ROLE_OPERATOR),
+                    onValueChange = {},
+                    label = { Text("System Role") },
+                    readOnly = true,
+                    enabled = false,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 OutlinedTextField(
                     value = employeeId,
                     onValueChange = { employeeId = it },
                     label = { Text("Employee ID (Optional)") },
-                    modifier = Modifier.fillMaxWidth().testTag("add_user_empid_input")
+                    modifier = Modifier.fillMaxWidth().testTag("add_user_empid_input"),
+                    singleLine = true,
+                    enabled = !isLoading
                 )
 
                 Row(
@@ -2702,7 +2903,12 @@ fun AddEditUserScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Account Enabled", fontWeight = FontWeight.Bold)
-                    Switch(checked = isActive, onCheckedChange = { isActive = it }, modifier = Modifier.testTag("add_user_active_switch"))
+                    Switch(
+                        checked = isActive,
+                        onCheckedChange = { isActive = it },
+                        enabled = !isLoading && !(isEditing && AuthUtils.isOwnerRole(userToEdit?.role)),
+                        modifier = Modifier.testTag("add_user_active_switch")
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -2712,7 +2918,8 @@ fun AddEditUserScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
-                        onClick = onBack, 
+                        onClick = onBack,
+                        enabled = !isLoading,
                         modifier = Modifier.weight(1f).testTag("add_user_cancel_button")
                     ) {
                         Text("Cancel")
@@ -2720,53 +2927,76 @@ fun AddEditUserScreen(
                     Button(
                         onClick = {
                             nameError = if (userName.isBlank()) "Display Name is required" else null
-                            emailError = if (email.isBlank()) "Login Username/Email is required" else null
-                            phoneError = if (mobileNumber.isBlank()) "Phone Number is required" else if (mobileNumber.trim().length < 10) "Enter a valid 10-digit phone number" else null
-                            passwordError = if (password.isBlank()) "Password is required" else if (password.trim().length < 4) "Password must be at least 4 characters" else null
+                            loginIdError = if (!isEditing) AuthUtils.validateLoginId(loginId) else null
+                            phoneError = when {
+                                mobileNumber.isBlank() -> "Phone Number is required"
+                                mobileNumber.trim().length < 10 -> "Enter a valid 10-digit phone number"
+                                else -> null
+                            }
+                            passwordError = if (!isEditing) {
+                                when {
+                                    password.isBlank() -> "Password is required"
+                                    password.length < AuthUtils.MIN_PASSWORD_LENGTH ->
+                                        "Password must be at least ${AuthUtils.MIN_PASSWORD_LENGTH} characters"
+                                    else -> null
+                                }
+                            } else null
 
-                            if (nameError != null || emailError != null || phoneError != null || passwordError != null) {
+                            if (nameError != null || loginIdError != null || phoneError != null || passwordError != null) {
                                 generalError = "Please correct the highlighted errors."
                                 return@Button
                             }
 
-                            // Duplicate email check
-                            val existingUser = viewModel.users.value.any { 
-                                it.email.equals(email.trim(), ignoreCase = true) && it.id != (userToEdit?.id ?: 0)
-                            }
-                            if (existingUser) {
-                                emailError = "Username/Email already exists. Please choose a different username."
-                                generalError = "Username already taken."
-                                return@Button
-                            }
-
-                            val u = User(
-                                id = userToEdit?.id ?: 0,
-                                userName = userName.trim(),
-                                mobileNumber = mobileNumber.trim(),
-                                email = email.trim(),
-                                role = role,
-                                passwordHash = password,
-                                isActive = isActive,
-                                schoolId = userToEdit?.schoolId ?: viewModel.currentUser.value?.schoolId,
-                                ownerId = userToEdit?.ownerId,
-                                employeeId = if (employeeId.isBlank()) null else employeeId.trim()
-                            )
-
-                            if (userToEdit == null) {
-                                viewModel.addUser(u)
-                                isSavedSuccessfully = true
-                                generalError = null
-                                Toast.makeText(context, "Operator account created successfully.", Toast.LENGTH_SHORT).show()
+                            if (!isEditing) {
+                                viewModel.createOperator(
+                                    userName = userName.trim(),
+                                    mobileNumber = mobileNumber.trim(),
+                                    loginId = loginId.trim(),
+                                    password = password,
+                                    employeeId = employeeId.trim().ifBlank { null },
+                                    isActive = isActive,
+                                    onSuccess = {
+                                        isSavedSuccessfully = true
+                                        generalError = null
+                                        Toast.makeText(context, "Operator account created successfully.", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onError = { err ->
+                                        generalError = err
+                                    }
+                                )
                             } else {
-                                viewModel.updateUser(u)
-                                Toast.makeText(context, "Account updated successfully!", Toast.LENGTH_SHORT).show()
-                                onBack()
+                                val updated = userToEdit!!.copy(
+                                    userName = userName.trim(),
+                                    mobileNumber = mobileNumber.trim(),
+                                    isActive = isActive,
+                                    employeeId = employeeId.trim().ifBlank { null }
+                                )
+                                viewModel.updateUser(updated) { err ->
+                                    if (err != null) {
+                                        generalError = err
+                                    } else {
+                                        Toast.makeText(context, "Account updated successfully!", Toast.LENGTH_SHORT).show()
+                                        onBack()
+                                    }
+                                }
                             }
                         },
+                        enabled = !isLoading,
                         modifier = Modifier.weight(1.5f).testTag("add_user_submit_button"),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E2836))
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        )
                     ) {
-                        Text("Save User")
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            Text(if (!isEditing) "Create Operator" else "Save Changes")
+                        }
                     }
                 }
             }
@@ -2906,148 +3136,12 @@ fun RegisterOwnerScreen(
     onBack: () -> Unit,
     onRegisterSuccess: () -> Unit
 ) {
-    val context = LocalContext.current
-    var userName by remember { mutableStateOf("") }
-    var email by remember { mutableStateOf("") }
-    var mobileNumber by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var confirmPassword by remember { mutableStateOf("") }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Register Owner Account") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    titleContentColor = MaterialTheme.colorScheme.onSurface,
-                    navigationIconContentColor = MaterialTheme.colorScheme.primary
-                )
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                text = "Owner Account Creation",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                modifier = Modifier.align(Alignment.Start)
-            )
-            Text(
-                text = "Set up your school owner ID to configure vehicles, fuel rates, and manage operators.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.Start)
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            OutlinedTextField(
-                value = userName,
-                onValueChange = { userName = it },
-                label = { Text("Owner Full Name") },
-                leadingIcon = { Icon(Icons.Filled.Person, contentDescription = null) },
-                modifier = Modifier.fillMaxWidth().testTag("reg_owner_name_input"),
-                singleLine = true
-            )
-
-            OutlinedTextField(
-                value = email,
-                onValueChange = { email = it },
-                label = { Text("Email Address (Username)") },
-                leadingIcon = { Icon(Icons.Filled.Email, contentDescription = null) },
-                modifier = Modifier.fillMaxWidth().testTag("reg_owner_email_input"),
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email)
-            )
-
-            OutlinedTextField(
-                value = mobileNumber,
-                onValueChange = { mobileNumber = it },
-                label = { Text("Mobile Number") },
-                leadingIcon = { Icon(Icons.Filled.Phone, contentDescription = null) },
-                modifier = Modifier.fillMaxWidth().testTag("reg_owner_phone_input"),
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone)
-            )
-
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it },
-                label = { Text("Secure Password") },
-                leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null) },
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth().testTag("reg_owner_password_input"),
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
-            )
-
-            OutlinedTextField(
-                value = confirmPassword,
-                onValueChange = { confirmPassword = it },
-                label = { Text("Confirm Password") },
-                leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null) },
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth().testTag("reg_owner_confirm_password_input"),
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Button(
-                onClick = {
-                    if (userName.isBlank() || email.isBlank() || mobileNumber.isBlank() || password.isBlank()) {
-                        Toast.makeText(context, "Please fill in all details.", Toast.LENGTH_SHORT).show()
-                        return@Button
-                    }
-                    if (password != confirmPassword) {
-                        Toast.makeText(context, "Passwords do not match.", Toast.LENGTH_SHORT).show()
-                        return@Button
-                    }
-                    val newOwner = User(
-                        userName = userName.trim(),
-                        mobileNumber = mobileNumber.trim(),
-                        email = email.trim(),
-                        role = "Admin",
-                        passwordHash = password,
-                        isActive = true
-                    )
-                    viewModel.registerOwner(
-                        user = newOwner,
-                        onSuccess = {
-                            onRegisterSuccess()
-                        },
-                        onError = { errorMsg ->
-                            Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
-                        }
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .testTag("reg_owner_submit_button"),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                )
-            ) {
-                Text("Register & Log In")
-            }
-        }
-    }
+    FirstTimeOwnerSetupScreen(
+        viewModel = viewModel,
+        showBackButton = true,
+        onGoToLogin = onBack,
+        onSetupSuccess = onRegisterSuccess
+    )
 }
 
 @Composable
@@ -3058,14 +3152,15 @@ fun OnboardingCreateOperatorScreen(
 ) {
     val context = LocalContext.current
     val currentUser by viewModel.currentUser.collectAsState()
-    
+    val isLoading by viewModel.isLoading.collectAsState()
+
     var operatorName by remember { mutableStateOf("") }
     var mobileNumber by remember { mutableStateOf("") }
     var emailOptional by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var employeeIdOptional by remember { mutableStateOf("") }
-    
+
     // Error states
     var nameError by remember { mutableStateOf<String?>(null) }
     var phoneError by remember { mutableStateOf<String?>(null) }
@@ -3075,7 +3170,7 @@ fun OnboardingCreateOperatorScreen(
 
     // Success state
     var isCreatedSuccessfully by remember { mutableStateOf(false) }
-    
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -3158,14 +3253,12 @@ fun OnboardingCreateOperatorScreen(
 
                     OutlinedButton(
                         onClick = {
-                            // Reset all input fields for creating another operator
                             operatorName = ""
                             mobileNumber = ""
                             emailOptional = ""
                             username = ""
                             password = ""
                             employeeIdOptional = ""
-                            // Reset errors
                             nameError = null
                             phoneError = null
                             usernameError = null
@@ -3204,9 +3297,9 @@ fun OnboardingCreateOperatorScreen(
                             )
                         }
                     }
-                    
+
                     Spacer(modifier = Modifier.height(8.dp))
-                    
+
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
@@ -3230,8 +3323,8 @@ fun OnboardingCreateOperatorScreen(
 
                     OutlinedTextField(
                         value = operatorName,
-                        onValueChange = { 
-                            operatorName = it 
+                        onValueChange = {
+                            operatorName = it
                             if (nameError != null) nameError = null
                         },
                         label = { Text("Operator Full Name") },
@@ -3239,13 +3332,14 @@ fun OnboardingCreateOperatorScreen(
                         isError = nameError != null,
                         supportingText = nameError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
                         modifier = Modifier.fillMaxWidth().testTag("onb_operator_name_input"),
-                        singleLine = true
+                        singleLine = true,
+                        enabled = !isLoading
                     )
 
                     OutlinedTextField(
                         value = mobileNumber,
-                        onValueChange = { 
-                            mobileNumber = it 
+                        onValueChange = {
+                            mobileNumber = it
                             if (phoneError != null) phoneError = null
                         },
                         label = { Text("Mobile Number") },
@@ -3254,7 +3348,8 @@ fun OnboardingCreateOperatorScreen(
                         supportingText = phoneError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
                         modifier = Modifier.fillMaxWidth().testTag("onb_operator_phone_input"),
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone)
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        enabled = !isLoading
                     )
 
                     OutlinedTextField(
@@ -3264,21 +3359,26 @@ fun OnboardingCreateOperatorScreen(
                         leadingIcon = { Icon(Icons.Filled.Email, contentDescription = null) },
                         modifier = Modifier.fillMaxWidth().testTag("onb_operator_email_input"),
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email)
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        enabled = !isLoading
                     )
 
                     OutlinedTextField(
                         value = username,
-                        onValueChange = { 
-                            username = it 
+                        onValueChange = {
+                            username = it
                             if (usernameError != null) usernameError = null
                         },
-                        label = { Text("Username (for Login)") },
-                        leadingIcon = { Icon(Icons.Filled.Person, contentDescription = null) },
+                        label = { Text("Login ID (e.g. op1)") },
+                        leadingIcon = { Icon(Icons.Filled.Badge, contentDescription = null) },
                         isError = usernameError != null,
-                        supportingText = usernameError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
+                        supportingText = {
+                            val preview = AuthUtils.loginIdToEmail(username.ifBlank { "op1" })
+                            Text(usernameError ?: "Firebase Auth ID: $preview")
+                        },
                         modifier = Modifier.fillMaxWidth().testTag("onb_operator_username_input"),
-                        singleLine = true
+                        singleLine = true,
+                        enabled = !isLoading
                     )
 
                     Row(
@@ -3288,25 +3388,26 @@ fun OnboardingCreateOperatorScreen(
                     ) {
                         OutlinedTextField(
                             value = password,
-                            onValueChange = { 
-                                password = it 
+                            onValueChange = {
+                                password = it
                                 if (passwordError != null) passwordError = null
                             },
-                            label = { Text("Password") },
+                            label = { Text("Password (min 6 chars)") },
                             leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null) },
                             isError = passwordError != null,
                             supportingText = passwordError?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
                             modifier = Modifier.weight(1f).testTag("onb_operator_password_input"),
-                            singleLine = true
+                            singleLine = true,
+                            enabled = !isLoading
                         )
                         Button(
                             onClick = {
-                                val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-                                val tempPass = (1..6).map { chars.random() }.joinToString("")
-                                password = tempPass
+                                val chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+                                password = (1..8).map { chars.random() }.joinToString("")
                                 passwordError = null
                             },
-                            modifier = Modifier.height(56.dp).testTag("onb_operator_gen_pass_button")
+                            modifier = Modifier.height(56.dp).testTag("onb_operator_gen_pass_button"),
+                            enabled = !isLoading
                         ) {
                             Text("Generate", fontSize = 12.sp)
                         }
@@ -3318,7 +3419,8 @@ fun OnboardingCreateOperatorScreen(
                         label = { Text("Employee ID (Optional)") },
                         leadingIcon = { Icon(Icons.Filled.Fingerprint, contentDescription = null) },
                         modifier = Modifier.fillMaxWidth().testTag("onb_operator_empid_input"),
-                        singleLine = true
+                        singleLine = true,
+                        enabled = !isLoading
                     )
 
                     Spacer(modifier = Modifier.height(16.dp))
@@ -3327,53 +3429,59 @@ fun OnboardingCreateOperatorScreen(
                         onClick = {
                             nameError = if (operatorName.isBlank()) "Operator Name is required" else null
                             phoneError = if (mobileNumber.isBlank()) "Mobile Number is required" else if (mobileNumber.trim().length < 10) "Enter a valid 10-digit mobile number" else null
-                            usernameError = if (username.isBlank()) "Username is required" else null
-                            passwordError = if (password.isBlank()) "Password is required" else if (password.trim().length < 4) "Password must be at least 4 characters" else null
+                            usernameError = AuthUtils.validateLoginId(username)
+                            passwordError = when {
+                                password.isBlank() -> "Password is required"
+                                password.trim().length < AuthUtils.MIN_PASSWORD_LENGTH ->
+                                    "Password must be at least ${AuthUtils.MIN_PASSWORD_LENGTH} characters"
+                                else -> null
+                            }
 
                             if (nameError != null || phoneError != null || usernameError != null || passwordError != null) {
                                 generalError = "Please correct the highlighted errors."
                                 return@Button
                             }
 
-                            val existingUser = viewModel.users.value.any { it.email.equals(username.trim(), ignoreCase = true) }
-                            if (existingUser) {
-                                usernameError = "Username/Email already exists. Please choose a different username."
-                                generalError = "Username already taken."
-                                return@Button
-                            }
-
-                            val currentOwner = currentUser
-                            if (currentOwner == null) {
-                                generalError = "Error: No logged-in Owner found."
-                                return@Button
-                            }
-                            val newOperator = User(
+                            viewModel.createOperator(
                                 userName = operatorName.trim(),
                                 mobileNumber = mobileNumber.trim(),
-                                email = username.trim(),
-                                role = "Operator",
-                                passwordHash = password.trim(),
+                                loginId = username.trim(),
+                                password = password.trim(),
+                                employeeId = employeeIdOptional.trim().ifBlank { null },
                                 isActive = true,
-                                schoolId = currentOwner.schoolId,
-                                employeeId = if (employeeIdOptional.isBlank()) null else employeeIdOptional.trim()
+                                onSuccess = {
+                                    isCreatedSuccessfully = true
+                                    generalError = null
+                                    Toast.makeText(context, "Operator account created successfully.", Toast.LENGTH_LONG).show()
+                                },
+                                onError = { err ->
+                                    generalError = err
+                                    Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                }
                             )
-                            viewModel.addUser(newOperator)
-                            isCreatedSuccessfully = true
-                            generalError = null
-                            Toast.makeText(context, "Operator account created successfully.", Toast.LENGTH_LONG).show()
                         },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
                             .testTag("onb_operator_submit_button"),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        enabled = !isLoading
                     ) {
-                        Text("Create Operator")
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Creating Operator...")
+                        } else {
+                            Text("Create Operator")
+                        }
                     }
 
                     OutlinedButton(
                         onClick = {
-                            // Reset form to clear all fields
                             operatorName = ""
                             mobileNumber = ""
                             emailOptional = ""
@@ -3390,7 +3498,8 @@ fun OnboardingCreateOperatorScreen(
                             .fillMaxWidth()
                             .height(50.dp)
                             .testTag("onb_operator_reset_button"),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        enabled = !isLoading
                     ) {
                         Text("Reset/Clear Form")
                     }
@@ -3401,7 +3510,8 @@ fun OnboardingCreateOperatorScreen(
                             .fillMaxWidth()
                             .height(50.dp)
                             .testTag("onb_operator_cancel_button"),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        enabled = !isLoading
                     ) {
                         Text("Cancel")
                     }
