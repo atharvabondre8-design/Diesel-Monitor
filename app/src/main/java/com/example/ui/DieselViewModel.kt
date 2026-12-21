@@ -140,9 +140,23 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
                     } else if (!liveProfile.isActive) {
                         performLocalSignOut("Your account has been deactivated by the Owner.")
                     } else {
+                        val wasMustChange = _currentUser.value?.mustChangePassword == true
                         _currentUser.value = liveProfile
+                        if (wasMustChange && !liveProfile.mustChangePassword) {
+                            attachListeners(liveProfile)
+                        }
                     }
                 }
+        }
+
+        // Block school data listeners until an Operator finishes a mandatory password change
+        if (user.mustChangePassword && !isOwner) {
+            _buses.value = emptyList()
+            _entries.value = emptyList()
+            _users.value = emptyList()
+            _auditLogs.value = emptyList()
+            _isUsersLoaded.value = true
+            return
         }
 
         // Buses synced for both Owner and Operator (Operator needs bus list for fuel entry dropdown)
@@ -259,13 +273,19 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         userName: String,
         mobileNumber: String,
         loginId: String,
+        recoveryEmail: String,
         password: String,
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val idError = AuthUtils.validateLoginId(loginId)
+        val idError = AuthUtils.validateOperatorLoginId(loginId)
         if (idError != null) {
             onError(idError)
+            return
+        }
+        val emailError = AuthUtils.validateRealEmail(recoveryEmail)
+        if (emailError != null) {
+            onError(emailError)
             return
         }
         if (password.length < AuthUtils.MIN_PASSWORD_LENGTH) {
@@ -279,6 +299,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
                 userName = userName,
                 mobileNumber = mobileNumber,
                 loginIdInput = loginId,
+                recoveryEmailInput = recoveryEmail,
                 password = password
             )
             _isLoading.value = false
@@ -293,6 +314,90 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
                 val message = err.message ?: "Failed to create Owner account."
                 _authError.value = message
                 onError(message)
+            }
+        }
+    }
+
+    // --- Owner Account Recovery & Neutral Password Reset ---
+    fun getCurrentAuthEmail(): String? = repository.getCurrentAuthEmail()
+
+    fun sendPasswordReset(
+        loginIdOrEmail: String,
+        onNeutralSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val trimmed = loginIdOrEmail.trim()
+        if (trimmed.isBlank()) {
+            onError("Enter your Login ID or registered email address.")
+            return
+        }
+        val idError = AuthUtils.validateLoginId(trimmed)
+        if (idError != null) {
+            onError(idError)
+            return
+        }
+
+        viewModelScope.launch {
+            _isLoading.value = true
+            val result = repository.sendPasswordReset(trimmed)
+            _isLoading.value = false
+
+            result.onSuccess { onNeutralSuccess() }
+                .onFailure { onError(it.message ?: "Could not process request. Please try again.") }
+        }
+    }
+
+    fun requestOwnerRecoveryEmail(
+        newEmail: String,
+        currentPassword: String,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val owner = _currentUser.value
+        if (owner == null || !AuthUtils.isOwnerRole(owner.role)) {
+            onError("Only the Owner can configure a recovery email.")
+            return
+        }
+        viewModelScope.launch {
+            _isLoading.value = true
+            val result = repository.requestOwnerRecoveryEmail(newEmail, currentPassword)
+            _isLoading.value = false
+            result.onSuccess { msg ->
+                repository.refreshOwnerEmailVerification().onSuccess { updated ->
+                    _currentUser.value = updated
+                }
+                onSuccess(msg)
+            }.onFailure {
+                onError(it.message ?: "Could not send verification email.")
+            }
+        }
+    }
+
+    fun resendOwnerVerificationEmail(
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isLoading.value = true
+            val result = repository.resendOwnerVerificationEmail()
+            _isLoading.value = false
+            result.onSuccess(onSuccess)
+                .onFailure { onError(it.message ?: "Could not resend verification email.") }
+        }
+    }
+
+    fun refreshOwnerEmailVerification(
+        onResult: (User?, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isLoading.value = true
+            val result = repository.refreshOwnerEmailVerification()
+            _isLoading.value = false
+            result.onSuccess { updated ->
+                _currentUser.value = updated
+                onResult(updated, null)
+            }.onFailure {
+                onResult(null, it.message ?: "Could not refresh verification status.")
             }
         }
     }
@@ -354,6 +459,51 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             val result = repository.updateUser(user)
             result.onSuccess { onComplete?.invoke(null) }
                 .onFailure { onComplete?.invoke(it.message ?: "Failed to update user.") }
+        }
+    }
+
+    fun resetOperatorAccess(
+        oldOperator: User,
+        newLoginId: String,
+        onSuccess: (OperatorResetResult) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val owner = _currentUser.value
+        if (owner == null || !AuthUtils.isOwnerRole(owner.role)) {
+            onError("Only the Owner can reset Operator access.")
+            return
+        }
+        viewModelScope.launch {
+            _isLoading.value = true
+            val result = repository.resetOperatorAccess(owner, oldOperator, newLoginId)
+            _isLoading.value = false
+            result.onSuccess(onSuccess)
+                .onFailure { onError(it.message ?: "Failed to reset Operator access.") }
+        }
+    }
+
+    fun completeForcedPasswordChange(
+        currentTempPassword: String,
+        newPassword: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val user = _currentUser.value
+        if (user == null) {
+            onError("You must be signed in.")
+            return
+        }
+        viewModelScope.launch {
+            _isLoading.value = true
+            val result = repository.completeForcedPasswordChange(user, currentTempPassword, newPassword)
+            _isLoading.value = false
+            result.onSuccess { updated ->
+                _currentUser.value = updated
+                attachListeners(updated)
+                onSuccess()
+            }.onFailure {
+                onError(it.message ?: "Failed to update password.")
+            }
         }
     }
 

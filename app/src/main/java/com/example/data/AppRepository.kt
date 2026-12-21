@@ -1,13 +1,15 @@
 package com.example.data
 
 import android.content.Context
+import android.os.Build
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
@@ -53,6 +55,8 @@ class AppRepository(context: Context) {
 
     fun getCurrentAuthUid(): String? = auth?.currentUser?.uid
 
+    fun getCurrentAuthEmail(): String? = auth?.currentUser?.email
+
     // --- Setup Check ---
     suspend fun checkOwnerSetupStatus(): SetupStatus {
         val db = firestore ?: return SetupStatus.Error(NOT_CONFIGURED_MESSAGE)
@@ -77,7 +81,7 @@ class AppRepository(context: Context) {
     }
 
     // --- Authentication ---
-    suspend fun signIn(loginIdInput: String, password: String): Result<User> {
+    suspend fun signIn(loginIdOrEmailInput: String, password: String): Result<User> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
         val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
 
@@ -85,22 +89,27 @@ class AppRepository(context: Context) {
             return Result.failure(Exception("No internet connection. Please check your network and try again."))
         }
 
-        val email = AuthUtils.loginIdToEmail(loginIdInput)
+        val email = AuthUtils.loginIdToEmail(loginIdOrEmailInput)
         return try {
             val authResult = firebaseAuth.signInWithEmailAndPassword(email, password).awaitResult()
-            val uid = authResult.user?.uid
+            val authUser = authResult.user
                 ?: return Result.failure(Exception("Authentication succeeded but user ID was missing."))
 
-            val userDoc = db.collection(COLLECTION_USERS).document(uid).get().awaitResult()
+            val userDoc = db.collection(COLLECTION_USERS).document(authUser.uid).get().awaitResult()
             if (!userDoc.exists()) {
                 firebaseAuth.signOut()
                 return Result.failure(Exception("Account profile not found or removed by the Owner."))
             }
 
-            val profile = userDoc.toUser()
+            var profile = userDoc.toUser()
             if (!profile.isActive) {
                 firebaseAuth.signOut()
                 return Result.failure(Exception("Your account is deactivated. Please contact the Owner."))
+            }
+
+            // Silently sync verified recovery email if Owner completed email verification
+            if (AuthUtils.isOwnerRole(profile.role)) {
+                profile = syncOwnerVerificationMetadata(authUser, profile, db)
             }
 
             Result.success(profile)
@@ -114,19 +123,32 @@ class AppRepository(context: Context) {
     suspend fun loadCurrentUserProfile(): Result<User?> {
         val firebaseAuth = auth ?: return Result.success(null)
         val db = firestore ?: return Result.success(null)
-        val uid = firebaseAuth.currentUser?.uid ?: return Result.success(null)
+        val authUser = firebaseAuth.currentUser ?: return Result.success(null)
 
         return try {
-            val doc = db.collection(COLLECTION_USERS).document(uid).get().awaitResult()
+            try {
+                authUser.reload().awaitResult()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Continue with cached token if offline reload fails
+            }
+
+            val doc = db.collection(COLLECTION_USERS).document(authUser.uid).get().awaitResult()
             if (!doc.exists()) {
                 firebaseAuth.signOut()
                 return Result.failure(Exception("Your account was removed by the Owner."))
             }
-            val user = doc.toUser()
+            var user = doc.toUser()
             if (!user.isActive) {
                 firebaseAuth.signOut()
                 return Result.failure(Exception("Your account is deactivated. Please contact the Owner."))
             }
+
+            if (AuthUtils.isOwnerRole(user.role)) {
+                user = syncOwnerVerificationMetadata(authUser, user, db)
+            }
+
             Result.success(user)
         } catch (e: CancellationException) {
             throw e
@@ -135,10 +157,49 @@ class AppRepository(context: Context) {
         }
     }
 
+    private suspend fun syncOwnerVerificationMetadata(
+        authUser: FirebaseUser,
+        profile: User,
+        db: FirebaseFirestore
+    ): User {
+        val liveEmail = authUser.email?.trim()?.lowercase() ?: return profile
+        val isReal = !AuthUtils.isSyntheticEmail(liveEmail)
+        if (!isReal) return profile
+
+        val isVerified = authUser.isEmailVerified
+        val needsSync = profile.email != liveEmail ||
+            profile.recoveryEmail != liveEmail ||
+            profile.recoveryEmailVerified != isVerified ||
+            (isVerified && !profile.recoveryEmailPending.isNullOrBlank())
+
+        if (!needsSync) return profile
+
+        return try {
+            val updates = hashMapOf<String, Any>(
+                "email" to liveEmail,
+                "recoveryEmail" to liveEmail,
+                "recoveryEmailVerified" to isVerified
+            )
+            if (isVerified && !profile.recoveryEmailPending.isNullOrBlank()) {
+                updates["recoveryEmailPending"] = FieldValue.delete()
+            }
+            db.collection(COLLECTION_USERS).document(authUser.uid).update(updates).awaitResult()
+            profile.copy(
+                email = liveEmail,
+                recoveryEmail = liveEmail,
+                recoveryEmailVerified = isVerified,
+                recoveryEmailPending = if (isVerified) null else profile.recoveryEmailPending
+            )
+        } catch (_: Exception) {
+            profile
+        }
+    }
+
     suspend fun registerFirstOwner(
         userName: String,
         mobileNumber: String,
         loginIdInput: String,
+        recoveryEmailInput: String,
         password: String
     ): Result<User> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
@@ -148,18 +209,23 @@ class AppRepository(context: Context) {
             return Result.failure(Exception("No internet connection. Please check your network and try again."))
         }
 
+        val emailError = AuthUtils.validateRealEmail(recoveryEmailInput)
+        if (emailError != null) {
+            return Result.failure(IllegalArgumentException(emailError))
+        }
+
         val normalizedLoginId = AuthUtils.normalizeLoginId(loginIdInput)
-        val email = AuthUtils.loginIdToEmail(normalizedLoginId)
+        val realEmail = recoveryEmailInput.trim().lowercase()
 
         var createdAuthUser: FirebaseUser? = null
         return try {
-            // Check setup status first before creating Auth account
             val setupSnap = db.collection(COLLECTION_APP_CONFIG).document(DOC_SETUP).get().awaitResult()
             if (setupSnap.exists() && setupSnap.getBoolean("ownerExists") == true) {
                 return Result.failure(Exception("An Owner account already exists. Please sign in instead."))
             }
 
-            val authResult = firebaseAuth.createUserWithEmailAndPassword(email, password).awaitResult()
+            // Create the Owner Auth account directly with their real email so password resets work on Spark plan
+            val authResult = firebaseAuth.createUserWithEmailAndPassword(realEmail, password).awaitResult()
             createdAuthUser = authResult.user
                 ?: return Result.failure(Exception("Could not create Owner account."))
 
@@ -172,7 +238,9 @@ class AppRepository(context: Context) {
                 "userName" to userName.trim(),
                 "mobileNumber" to mobileNumber.trim(),
                 "loginId" to normalizedLoginId,
-                "email" to email,
+                "email" to realEmail,
+                "recoveryEmail" to realEmail,
+                "recoveryEmailVerified" to false,
                 "role" to User.ROLE_OWNER,
                 "isActive" to true,
                 "schoolId" to schoolId,
@@ -200,24 +268,31 @@ class AppRepository(context: Context) {
                 transaction.set(setupRef, setupData)
             }.awaitResult()
 
+            // Best-effort verification email (do not roll back account if rate-limited)
+            try {
+                createdAuthUser.sendEmailVerification().awaitResult()
+            } catch (_: Exception) {
+            }
+
             Result.success(
                 User(
                     id = uid,
                     userName = userName.trim(),
                     mobileNumber = mobileNumber.trim(),
                     loginId = normalizedLoginId,
-                    email = email,
+                    email = realEmail,
                     role = User.ROLE_OWNER,
                     isActive = true,
                     schoolId = schoolId,
                     ownerId = ownerId,
-                    createdAt = now
+                    createdAt = now,
+                    recoveryEmail = realEmail,
+                    recoveryEmailVerified = false
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Roll back the orphaned Auth account if Firestore setup write failed
             createdAuthUser?.let { user ->
                 try {
                     user.delete().awaitResult()
@@ -229,6 +304,164 @@ class AppRepository(context: Context) {
         }
     }
 
+    // --- Owner Account Recovery ---
+    /**
+     * Adds or updates an existing Owner's real recovery email using Firebase Auth's
+     * verifyBeforeUpdateEmail (free Spark plan, no account recreation, preserves UID & data).
+     */
+    suspend fun requestOwnerRecoveryEmail(
+        newEmailInput: String,
+        currentPassword: String
+    ): Result<String> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val authUser = firebaseAuth.currentUser
+            ?: return Result.failure(Exception("You must be signed in as Owner."))
+
+        if (!AuthUtils.isOnline(appContext)) {
+            return Result.failure(Exception("No internet connection. Please check your network and try again."))
+        }
+
+        val emailError = AuthUtils.validateRealEmail(newEmailInput)
+        if (emailError != null) {
+            return Result.failure(IllegalArgumentException(emailError))
+        }
+        if (currentPassword.isBlank()) {
+            return Result.failure(IllegalArgumentException("Please enter your current password to confirm."))
+        }
+
+        val currentAuthEmail = authUser.email
+            ?: return Result.failure(Exception("Current sign-in email could not be determined."))
+        val targetEmail = newEmailInput.trim().lowercase()
+
+        return try {
+            // Firebase requires recent sign-in before changing email
+            val credential = EmailAuthProvider.getCredential(currentAuthEmail, currentPassword)
+            authUser.reauthenticate(credential).awaitResult()
+
+            if (currentAuthEmail.equals(targetEmail, ignoreCase = true)) {
+                authUser.reload().awaitResult()
+                if (authUser.isEmailVerified) {
+                    db.collection(COLLECTION_USERS).document(authUser.uid).update(
+                        mapOf(
+                            "email" to targetEmail,
+                            "recoveryEmail" to targetEmail,
+                            "recoveryEmailVerified" to true,
+                            "recoveryEmailPending" to FieldValue.delete()
+                        )
+                    ).awaitResult()
+                    return Result.success("Your recovery email is already verified.")
+                } else {
+                    authUser.sendEmailVerification().awaitResult()
+                    db.collection(COLLECTION_USERS).document(authUser.uid).update(
+                        mapOf(
+                            "recoveryEmail" to targetEmail,
+                            "recoveryEmailVerified" to false
+                        )
+                    ).awaitResult()
+                    return Result.success(
+                        "Verification link sent to $targetEmail. Please open it (check spam too), then tap Refresh Status."
+                    )
+                }
+            }
+
+            // Send verification link; Firebase Auth switches the email only after the link is clicked
+            authUser.verifyBeforeUpdateEmail(targetEmail).awaitResult()
+
+            db.collection(COLLECTION_USERS).document(authUser.uid).update(
+                mapOf("recoveryEmailPending" to targetEmail)
+            ).awaitResult()
+
+            Result.success(
+                "Verification link sent to $targetEmail. Click the link in your inbox (check spam too), then tap Refresh Status. After verification, sign in and reset passwords using $targetEmail."
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        }
+    }
+
+    suspend fun resendOwnerVerificationEmail(): Result<String> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val authUser = firebaseAuth.currentUser
+            ?: return Result.failure(Exception("You must be signed in."))
+        if (!AuthUtils.isOnline(appContext)) {
+            return Result.failure(Exception("No internet connection. Please check your network and try again."))
+        }
+        val currentEmail = authUser.email
+        if (currentEmail.isNullOrBlank() || AuthUtils.isSyntheticEmail(currentEmail)) {
+            return Result.failure(Exception("Add a real recovery email first before requesting verification."))
+        }
+        return try {
+            authUser.sendEmailVerification().awaitResult()
+            Result.success("Verification email resent to $currentEmail. Please check your inbox and spam folder.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        }
+    }
+
+    suspend fun refreshOwnerEmailVerification(): Result<User> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val authUser = firebaseAuth.currentUser
+            ?: return Result.failure(Exception("You must be signed in."))
+
+        if (!AuthUtils.isOnline(appContext)) {
+            return Result.failure(Exception("No internet connection. Please check your network and try again."))
+        }
+
+        return try {
+            authUser.reload().awaitResult()
+            val doc = db.collection(COLLECTION_USERS).document(authUser.uid).get().awaitResult()
+            if (!doc.exists()) {
+                return Result.failure(Exception("Account profile not found."))
+            }
+            val synced = syncOwnerVerificationMetadata(authUser, doc.toUser(), db)
+            Result.success(synced)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        }
+    }
+
+    /**
+     * Neutral password reset trigger. NEVER reads Firestore and NEVER reveals
+     * whether an account exists or what email is registered.
+     */
+    suspend fun sendPasswordReset(loginIdOrEmailInput: String): Result<Unit> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        if (!AuthUtils.isOnline(appContext)) {
+            return Result.failure(Exception("No internet connection. Please check your network and try again."))
+        }
+
+        val email = AuthUtils.loginIdToEmail(loginIdOrEmailInput)
+        return try {
+            firebaseAuth.sendPasswordResetEmail(email).awaitResult()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: FirebaseAuthInvalidUserException) {
+            // Keep response neutral so account existence is never leaked
+            Result.success(Unit)
+        } catch (e: Exception) {
+            val mapped = AuthUtils.mapAuthError(e)
+            if (mapped.contains("no internet", ignoreCase = true) ||
+                mapped.contains("too many attempts", ignoreCase = true) ||
+                mapped.contains("invalid email", ignoreCase = true)
+            ) {
+                Result.failure(Exception(mapped))
+            } else {
+                // Keep response neutral for non-existence / credential lookup errors
+                Result.success(Unit)
+            }
+        }
+    }
+
+    // --- Operator Provisioning & Reset (Owner Only, Secondary FirebaseApp) ---
     /**
      * Creates an Operator account using a secondary FirebaseApp instance so the
      * currently signed-in Owner stays logged in on the primary FirebaseAuth instance.
@@ -241,7 +474,8 @@ class AppRepository(context: Context) {
         loginIdInput: String,
         password: String,
         employeeId: String?,
-        isActive: Boolean = true
+        isActive: Boolean = true,
+        mustChangePassword: Boolean = false
     ): Result<User> {
         val primaryAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
         val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
@@ -280,6 +514,7 @@ class AppRepository(context: Context) {
                 "email" to email,
                 "role" to User.ROLE_OPERATOR,
                 "isActive" to isActive,
+                "mustChangePassword" to mustChangePassword,
                 "schoolId" to ownerSchoolId,
                 "createdAt" to now,
                 "serverCreatedAt" to FieldValue.serverTimestamp()
@@ -288,7 +523,6 @@ class AppRepository(context: Context) {
                 operatorData["employeeId"] = employeeId.trim()
             }
 
-            // Write Operator profile to Firestore as the primary authenticated Owner
             db.collection(COLLECTION_USERS).document(newUid).set(operatorData).awaitResult()
 
             Result.success(
@@ -302,13 +536,13 @@ class AppRepository(context: Context) {
                     isActive = isActive,
                     schoolId = ownerSchoolId,
                     employeeId = employeeId?.trim()?.takeIf { it.isNotEmpty() },
-                    createdAt = now
+                    createdAt = now,
+                    mustChangePassword = mustChangePassword
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Best-effort cleanup of orphaned secondary Auth account if Firestore write failed
             createdSecondaryUser?.let { user ->
                 try {
                     user.delete().awaitResult()
@@ -321,6 +555,194 @@ class AppRepository(context: Context) {
                 secondaryAuth.signOut()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    /**
+     * Resets an Operator's access on the Spark plan:
+     * 1. Creates a NEW Firebase Auth account with a new Login ID and generated temp password
+     *    using a secondary FirebaseApp so the Owner stays logged in.
+     * 2. Atomically creates the new Operator profile (mustChangePassword = true) and marks
+     *    the old Operator profile inactive (isActive = false). No old data or entries are deleted.
+     * 3. Writes an immutable audit log (never contains any password).
+     * 4. Returns the temporary password in memory ONLY to be displayed once to the Owner.
+     */
+    suspend fun resetOperatorAccess(
+        owner: User,
+        oldOperator: User,
+        newLoginIdInput: String
+    ): Result<OperatorResetResult> {
+        val primaryAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+
+        if (primaryAuth.currentUser == null) {
+            return Result.failure(Exception("You must be signed in as Owner."))
+        }
+        if (AuthUtils.isOwnerRole(oldOperator.role) || oldOperator.id == owner.id) {
+            return Result.failure(Exception("Cannot reset the Owner account from here."))
+        }
+        if (oldOperator.id.isBlank()) {
+            return Result.failure(Exception("Operator ID is missing."))
+        }
+        if (!AuthUtils.isOnline(appContext)) {
+            return Result.failure(Exception("No internet connection. Please check your network and try again."))
+        }
+
+        val idError = AuthUtils.validateOperatorLoginId(newLoginIdInput)
+        if (idError != null) {
+            return Result.failure(IllegalArgumentException(idError))
+        }
+
+        val normalizedNewLoginId = AuthUtils.normalizeLoginId(newLoginIdInput)
+        val oldLoginId = oldOperator.loginId.ifBlank { AuthUtils.emailToLoginId(oldOperator.email) }
+        if (normalizedNewLoginId.equals(oldLoginId, ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("Please choose a different Login ID from '$oldLoginId'."))
+        }
+
+        val newEmail = AuthUtils.loginIdToEmail(normalizedNewLoginId)
+        val tempPassword = AuthUtils.generateTempPassword(10)
+
+        val secondaryAuth = try {
+            getOrCreateSecondaryAuth()
+        } catch (e: Exception) {
+            return Result.failure(Exception("Could not initialize account reset: ${e.message}"))
+        }
+
+        var createdSecondaryUser: FirebaseUser? = null
+        return try {
+            val authResult = secondaryAuth.createUserWithEmailAndPassword(newEmail, tempPassword).awaitResult()
+            createdSecondaryUser = authResult.user
+                ?: return Result.failure(Exception("Failed to create replacement Operator credentials."))
+
+            val newUid = createdSecondaryUser.uid
+            val now = System.currentTimeMillis()
+
+            val newOperatorData = hashMapOf<String, Any>(
+                "userName" to oldOperator.userName.trim(),
+                "mobileNumber" to oldOperator.mobileNumber.trim(),
+                "loginId" to normalizedNewLoginId,
+                "email" to newEmail,
+                "role" to User.ROLE_OPERATOR,
+                "isActive" to true,
+                "mustChangePassword" to true,
+                "previousAccountUid" to oldOperator.id,
+                "schoolId" to owner.schoolId,
+                "createdAt" to now,
+                "serverCreatedAt" to FieldValue.serverTimestamp()
+            )
+            if (!oldOperator.employeeId.isNullOrBlank()) {
+                newOperatorData["employeeId"] = oldOperator.employeeId.trim()
+            }
+
+            val oldUpdates = mapOf(
+                "isActive" to false,
+                "replacedByUid" to newUid,
+                "deactivatedAt" to now
+            )
+
+            val logRef = db.collection(COLLECTION_AUDIT_LOGS).document()
+            val auditPayload = AuditLog(
+                id = logRef.id,
+                schoolId = owner.schoolId,
+                entryId = "ACCESS_RESET",
+                editedBy = owner.userName.ifBlank { owner.loginId },
+                editedByUid = owner.id,
+                timestamp = now,
+                device = Build.MODEL ?: "Android Device",
+                previousValues = "Operator '$oldLoginId' (Active)",
+                newValues = "Operator '$oldLoginId' set Inactive; replaced by '$normalizedNewLoginId' (password change required on first login)",
+                reason = "Owner reset Operator access"
+            ).toMap()
+
+            val batch = db.batch()
+            batch.set(db.collection(COLLECTION_USERS).document(newUid), newOperatorData)
+            batch.update(db.collection(COLLECTION_USERS).document(oldOperator.id), oldUpdates)
+            batch.set(logRef, auditPayload)
+            batch.commit().awaitResult()
+
+            val newUser = User(
+                id = newUid,
+                userName = oldOperator.userName.trim(),
+                mobileNumber = oldOperator.mobileNumber.trim(),
+                loginId = normalizedNewLoginId,
+                email = newEmail,
+                role = User.ROLE_OPERATOR,
+                isActive = true,
+                schoolId = owner.schoolId,
+                employeeId = oldOperator.employeeId?.trim()?.takeIf { it.isNotEmpty() },
+                createdAt = now,
+                mustChangePassword = true,
+                previousAccountUid = oldOperator.id
+            )
+
+            Result.success(OperatorResetResult(newUser, tempPassword))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            createdSecondaryUser?.let { user ->
+                try {
+                    user.delete().awaitResult()
+                } catch (_: Exception) {
+                }
+            }
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        } finally {
+            try {
+                secondaryAuth.signOut()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Completes an Operator's mandatory password change after logging in with a temporary password.
+     * Passwords are passed ONLY to Firebase Auth and never written to Firestore.
+     */
+    suspend fun completeForcedPasswordChange(
+        currentUser: User,
+        currentTempPassword: String,
+        newPassword: String
+    ): Result<User> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val authUser = firebaseAuth.currentUser
+            ?: return Result.failure(Exception("You must be signed in to update your password."))
+
+        if (!AuthUtils.isOnline(appContext)) {
+            return Result.failure(Exception("No internet connection. Please check your network and try again."))
+        }
+        if (currentTempPassword.isBlank()) {
+            return Result.failure(IllegalArgumentException("Enter your temporary password."))
+        }
+        if (newPassword.length < AuthUtils.MIN_PASSWORD_LENGTH) {
+            return Result.failure(
+                IllegalArgumentException("New password must be at least ${AuthUtils.MIN_PASSWORD_LENGTH} characters.")
+            )
+        }
+        if (newPassword == currentTempPassword) {
+            return Result.failure(IllegalArgumentException("New password must be different from your temporary password."))
+        }
+
+        val authEmail = authUser.email
+            ?: return Result.failure(Exception("Could not determine account email."))
+
+        return try {
+            val credential = EmailAuthProvider.getCredential(authEmail, currentTempPassword)
+            authUser.reauthenticate(credential).awaitResult()
+            authUser.updatePassword(newPassword).awaitResult()
+
+            db.collection(COLLECTION_USERS).document(authUser.uid).update(
+                mapOf(
+                    "mustChangePassword" to false,
+                    "passwordChangedAt" to FieldValue.serverTimestamp()
+                )
+            ).awaitResult()
+
+            Result.success(currentUser.copy(mustChangePassword = false))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
         }
     }
 
@@ -365,7 +787,13 @@ class AppRepository(context: Context) {
                     }
                     val list = snapshot?.documents
                         ?.map { it.toUser() }
-                        ?.sortedWith(compareBy({ !AuthUtils.isOwnerRole(it.role) }, { it.userName.lowercase() }))
+                        ?.sortedWith(
+                            compareBy(
+                                { !AuthUtils.isOwnerRole(it.role) },
+                                { !it.isActive },
+                                { it.userName.lowercase() }
+                            )
+                        )
                         ?: emptyList()
                     trySend(list)
                 }
@@ -446,18 +874,18 @@ class AppRepository(context: Context) {
         val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
         if (user.id.isBlank()) return Result.failure(IllegalArgumentException("User ID is missing."))
         return try {
-            val updates = hashMapOf<String, Any?>(
+            val updates = hashMapOf<String, Any>(
                 "userName" to user.userName.trim(),
                 "mobileNumber" to user.mobileNumber.trim(),
-                "isActive" to user.isActive,
-                "employeeId" to user.employeeId?.trim()?.takeIf { it.isNotEmpty() }
-            ).filterValues { it != null } as Map<String, Any>
-
-            db.collection(COLLECTION_USERS).document(user.id).update(updates).awaitResult()
-            if (user.employeeId.isNullOrBlank()) {
-                db.collection(COLLECTION_USERS).document(user.id)
-                    .update("employeeId", FieldValue.delete()).awaitResult()
+                "isActive" to user.isActive
+            )
+            val cleanEmpId = user.employeeId?.trim()
+            if (!cleanEmpId.isNullOrEmpty()) {
+                updates["employeeId"] = cleanEmpId
+            } else {
+                updates["employeeId"] = FieldValue.delete()
             }
+            db.collection(COLLECTION_USERS).document(user.id).update(updates).awaitResult()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -566,7 +994,7 @@ class AppRepository(context: Context) {
         }
     }
 
-    // --- Safe Document Mappers (explicit to avoid Kotlin reflection/boolean quirks) ---
+    // --- Safe Document Mappers ---
     private fun DocumentSnapshot.toUser(): User {
         val rawEmail = getString("email") ?: ""
         val rawLoginId = getString("loginId") ?: AuthUtils.emailToLoginId(rawEmail)
@@ -581,7 +1009,14 @@ class AppRepository(context: Context) {
             schoolId = getString("schoolId") ?: "",
             ownerId = getString("ownerId"),
             employeeId = getString("employeeId"),
-            createdAt = (get("createdAt") as? Number)?.toLong() ?: 0L
+            createdAt = (get("createdAt") as? Number)?.toLong() ?: 0L,
+            recoveryEmail = getString("recoveryEmail"),
+            recoveryEmailPending = getString("recoveryEmailPending"),
+            recoveryEmailVerified = getBoolean("recoveryEmailVerified") ?: false,
+            mustChangePassword = getBoolean("mustChangePassword") ?: false,
+            previousAccountUid = getString("previousAccountUid"),
+            replacedByUid = getString("replacedByUid"),
+            deactivatedAt = (get("deactivatedAt") as? Number)?.toLong()
         )
     }
 

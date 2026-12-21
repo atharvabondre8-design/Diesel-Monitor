@@ -38,12 +38,14 @@ fun FirstTimeOwnerSetupScreen(
 
     var userName by remember { mutableStateOf("") }
     var loginId by remember { mutableStateOf("owner") }
+    var recoveryEmail by remember { mutableStateOf("") }
     var mobileNumber by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
 
     var nameError by remember { mutableStateOf<String?>(null) }
     var loginIdError by remember { mutableStateOf<String?>(null) }
+    var emailError by remember { mutableStateOf<String?>(null) }
     var phoneError by remember { mutableStateOf<String?>(null) }
     var passwordError by remember { mutableStateOf<String?>(null) }
     var confirmPasswordError by remember { mutableStateOf<String?>(null) }
@@ -109,7 +111,7 @@ fun FirstTimeOwnerSetupScreen(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "No Owner account was found yet. Create the primary Owner account so you can log in and sync data across every device.",
+                    text = "No Owner account was found yet. Provide a real email address so you can verify your account and recover your password anytime.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -167,17 +169,37 @@ fun FirstTimeOwnerSetupScreen(
                         loginIdError = null
                         generalError = null
                     },
-                    label = { Text("Login ID (e.g. owner)") },
+                    label = { Text("Display Login ID (e.g. owner)") },
                     leadingIcon = { Icon(Icons.Filled.Badge, contentDescription = null) },
                     isError = loginIdError != null,
                     supportingText = {
-                        val preview = AuthUtils.loginIdToEmail(loginId.ifBlank { "owner" })
-                        Text(loginIdError ?: "Firebase Auth ID: $preview")
+                        Text(loginIdError ?: "Shown on your profile and audit logs.")
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("reg_owner_login_id_input"),
+                    singleLine = true,
+                    enabled = !isLoading
+                )
+
+                OutlinedTextField(
+                    value = recoveryEmail,
+                    onValueChange = {
+                        recoveryEmail = it
+                        emailError = null
+                        generalError = null
+                    },
+                    label = { Text("Owner Email (for Sign-In & Recovery)") },
+                    leadingIcon = { Icon(Icons.Filled.Email, contentDescription = null) },
+                    isError = emailError != null,
+                    supportingText = {
+                        Text(emailError ?: "Used for verification and password resets. Sign in with this email.")
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("reg_owner_email_input"),
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     enabled = !isLoading
                 )
 
@@ -245,7 +267,8 @@ fun FirstTimeOwnerSetupScreen(
                 Button(
                     onClick = {
                         nameError = if (userName.isBlank()) "Owner full name is required." else null
-                        loginIdError = AuthUtils.validateLoginId(loginId)
+                        loginIdError = AuthUtils.validateOperatorLoginId(loginId)
+                        emailError = AuthUtils.validateRealEmail(recoveryEmail)
                         phoneError = when {
                             mobileNumber.isBlank() -> "Mobile number is required."
                             mobileNumber.trim().length < 10 -> "Enter a valid mobile number."
@@ -261,8 +284,8 @@ fun FirstTimeOwnerSetupScreen(
                             "Passwords do not match."
                         } else null
 
-                        if (nameError != null || loginIdError != null || phoneError != null ||
-                            passwordError != null || confirmPasswordError != null
+                        if (nameError != null || loginIdError != null || emailError != null ||
+                            phoneError != null || passwordError != null || confirmPasswordError != null
                         ) {
                             return@Button
                         }
@@ -271,6 +294,7 @@ fun FirstTimeOwnerSetupScreen(
                             userName = userName.trim(),
                             mobileNumber = mobileNumber.trim(),
                             loginId = loginId.trim(),
+                            recoveryEmail = recoveryEmail.trim(),
                             password = password,
                             onSuccess = {
                                 onSetupSuccess()

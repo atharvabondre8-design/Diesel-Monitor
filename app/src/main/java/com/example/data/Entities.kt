@@ -36,13 +36,30 @@ data class User(
     val schoolId: String = "",
     val ownerId: String? = null,
     val employeeId: String? = null,
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val recoveryEmail: String? = null,
+    val recoveryEmailPending: String? = null,
+    @get:PropertyName("recoveryEmailVerified")
+    @PropertyName("recoveryEmailVerified")
+    val recoveryEmailVerified: Boolean = false,
+    @get:PropertyName("mustChangePassword")
+    @PropertyName("mustChangePassword")
+    val mustChangePassword: Boolean = false,
+    val previousAccountUid: String? = null,
+    val replacedByUid: String? = null,
+    val deactivatedAt: Long? = null
 ) {
     companion object {
         const val ROLE_OWNER = "Owner"
         const val ROLE_OPERATOR = "Operator"
     }
 }
+
+/** In-memory result only — temporaryPassword is never persisted to Firestore or disk. */
+data class OperatorResetResult(
+    val newOperator: User,
+    val temporaryPassword: String
+)
 
 @Keep
 @IgnoreExtraProperties

@@ -21,6 +21,14 @@ service cloud.firestore {
       return get(userPath(request.auth.uid)).data;
     }
 
+    // Active user who is NOT waiting on a mandatory first-login password change.
+    // Backward-compatible: existing profiles without mustChangePassword remain allowed.
+    function hasActiveDataAccess() {
+      return hasActiveProfile()
+        && (!('mustChangePassword' in currentUserData())
+          || currentUserData().mustChangePassword != true);
+    }
+
     function isSameSchool(schoolId) {
       return schoolId is string
         && schoolId.size() > 0
@@ -34,44 +42,59 @@ service cloud.firestore {
     }
 
     function hasNoPasswordFields() {
-      return !request.resource.data.keys().hasAny(['password', 'passwordHash']);
+      return !request.resource.data.keys().hasAny([
+        'password',
+        'passwordHash',
+        'tempPassword',
+        'temporaryPassword'
+      ]);
     }
 
-    // First-time setup marker (single document: app_config/setup)
+    // 1. First-time Owner setup marker (single document: app_config/setup)
+    // Contains NO emails, names, phone numbers, passwords, or user lists.
     match /app_config/setup {
-      // Public single-doc read so unauthenticated clients can detect whether setup is needed
       allow get: if true;
       allow list: if false;
 
-      // Only the first Owner can create the setup doc once, atomically with users/{uid}
       allow create: if isSignedIn()
         && !exists(/databases/$(database)/documents/app_config/setup)
+        && request.resource.data.keys().hasOnly(['ownerExists', 'schoolId', 'ownerUid', 'createdAt'])
         && request.resource.data.ownerExists == true
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.schoolId is string
-        && request.resource.data.schoolId.size() > 0;
+        && request.resource.data.schoolId.size() > 0
+        && getAfter(userPath(request.auth.uid)).data.role == 'Owner'
+        && getAfter(userPath(request.auth.uid)).data.schoolId == request.resource.data.schoolId;
 
       allow update, delete: if false;
     }
 
-    // User profiles (Owner & Operators). Passwords are NEVER stored here.
+    // 2. User profiles (Owner & Operators). Passwords are NEVER stored here.
+    // Unauthenticated users cannot read any user document or list users/emails.
     match /users/{uid} {
-      allow read: if isSignedIn()
+      // Signed-in user can read their own profile (so deactivated accounts get a clear message);
+      // only the school's active Owner can read other profiles or list users.
+      allow get: if isSignedIn()
         && (request.auth.uid == uid || isOwner(resource.data.schoolId));
+
+      allow list: if isOwner(resource.data.schoolId);
 
       allow create: if isSignedIn()
         && hasNoPasswordFields()
         && request.resource.data.schoolId is string
         && request.resource.data.schoolId.size() > 0
         && (
-          // First-time Owner creating their own profile before app_config/setup exists
+          // First-time Owner creating their own profile atomically with app_config/setup
           (
             request.auth.uid == uid
             && request.resource.data.role == 'Owner'
             && request.resource.data.isActive == true
             && !exists(/databases/$(database)/documents/app_config/setup)
+            && getAfter(/databases/$(database)/documents/app_config/setup).data.ownerExists == true
+            && getAfter(/databases/$(database)/documents/app_config/setup).data.ownerUid == uid
+            && getAfter(/databases/$(database)/documents/app_config/setup).data.schoolId == request.resource.data.schoolId
           )
-          // Active Owner creating an Operator profile in the same school
+          // Active Owner creating or replacing an Operator profile in the same school
           || (
             isOwner(request.resource.data.schoolId)
             && request.resource.data.role == 'Operator'
@@ -79,21 +102,35 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isOwner(resource.data.schoolId)
-        && hasNoPasswordFields()
-        && request.resource.data.schoolId == resource.data.schoolId
-        && request.resource.data.role == resource.data.role
-        && (uid != request.auth.uid || request.resource.data.isActive == true);
+      allow update: if hasNoPasswordFields()
+        && (
+          // Owner updating any profile in the same school (including marking old Operator inactive on reset)
+          (
+            isOwner(resource.data.schoolId)
+            && request.resource.data.schoolId == resource.data.schoolId
+            && request.resource.data.role == resource.data.role
+            && (uid != request.auth.uid || request.resource.data.isActive == true)
+          )
+          // Active Operator clearing ONLY their own mustChangePassword flag after setting a new Auth password
+          || (
+            hasActiveProfile()
+            && request.auth.uid == uid
+            && resource.data.mustChangePassword == true
+            && request.resource.data.mustChangePassword == false
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['mustChangePassword', 'passwordChangedAt'])
+          )
+        );
 
-      // Owner can delete Operator profiles in the same school to immediately revoke app/data access
+      // Only the Owner can delete Operator profiles in the same school
       allow delete: if isOwner(resource.data.schoolId)
         && resource.data.role == 'Operator'
         && uid != request.auth.uid;
     }
 
-    // School buses
+    // 3. School buses (read by active school members who completed password setup; managed only by Owner)
     match /buses/{busId} {
-      allow read: if hasActiveProfile() && isSameSchool(resource.data.schoolId);
+      allow read: if hasActiveDataAccess() && isSameSchool(resource.data.schoolId);
 
       allow create: if isOwner(request.resource.data.schoolId)
         && request.resource.data.busNumber is string
@@ -105,12 +142,12 @@ service cloud.firestore {
       allow delete: if isOwner(resource.data.schoolId);
     }
 
-    // Daily diesel consumption entries
+    // 4. Daily diesel consumption entries
+    // Past entries remain intact and visible to the Owner even after an Operator is deactivated or reset.
     match /diesel_entries/{entryId} {
-      allow read: if hasActiveProfile() && isSameSchool(resource.data.schoolId);
+      allow read: if hasActiveDataAccess() && isSameSchool(resource.data.schoolId);
 
-      // Owners and active Operators can add new entries for their school
-      allow create: if hasActiveProfile()
+      allow create: if hasActiveDataAccess()
         && isSameSchool(request.resource.data.schoolId)
         && request.resource.data.createdByUid == request.auth.uid
         && request.resource.data.dieselFilled is number
@@ -118,16 +155,18 @@ service cloud.firestore {
         && request.resource.data.amountPaid is number
         && request.resource.data.amountPaid > 0
         && request.resource.data.odometerReading is number
-        && request.resource.data.odometerReading > 0;
+        && request.resource.data.odometerReading > 0
+        && request.resource.data.isSoftDeleted == false
+        && request.resource.data.isLocked == false;
 
-      // Only the Owner can edit or soft-delete/delete entries
+      // Only the Owner can edit, lock, soft-delete, or delete entries
       allow update: if isOwner(resource.data.schoolId)
         && request.resource.data.schoolId == resource.data.schoolId;
 
       allow delete: if isOwner(resource.data.schoolId);
     }
 
-    // Immutable audit logs for Owner edits/deletions
+    // 5. Immutable audit logs for Owner edits, deletions, and Operator access resets
     match /audit_logs/{logId} {
       allow read: if isOwner(resource.data.schoolId);
 
@@ -137,7 +176,7 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Deny all other paths by default
+    // Default deny everything else
     match /{document=**} {
       allow read, write: if false;
     }

@@ -59,6 +59,8 @@ sealed class Screen {
     object UsersMasterList : Screen()
     object RegisterOwner : Screen()
     object OnboardingCreateOperator : Screen()
+    object OwnerRecovery : Screen()
+    object ForceChangePassword : Screen()
 }
 
 @Composable
@@ -101,8 +103,12 @@ fun DieselApp(viewModel: DieselViewModel) {
                     }
                 }
             } else {
-                // Operators can only view their dashboard and add diesel entries
-                if (currentScreen != Screen.AddEditDieselEntry(null)) {
+                // Operators with a temporary password must set a new password before any data access
+                if (currentUser?.mustChangePassword == true) {
+                    currentScreen = Screen.ForceChangePassword
+                } else if (currentScreen == Screen.ForceChangePassword || currentScreen == Screen.Login) {
+                    currentScreen = Screen.OperatorDashboard
+                } else if (currentScreen != Screen.AddEditDieselEntry(null)) {
                     currentScreen = Screen.OperatorDashboard
                 }
             }
@@ -143,7 +149,10 @@ fun DieselApp(viewModel: DieselViewModel) {
                     },
                     isLoading = isLoading,
                     setupStatus = setupStatus,
-                    onRetrySetup = { viewModel.refreshSetupStatus() }
+                    onRetrySetup = { viewModel.refreshSetupStatus() },
+                    onForgotPasswordSubmit = { input, onNeutralSent, onError ->
+                        viewModel.sendPasswordReset(input, onNeutralSent, onError)
+                    }
                 )
                 is Screen.RegisterOwner -> FirstTimeOwnerSetupScreen(
                     viewModel = viewModel,
@@ -153,8 +162,24 @@ fun DieselApp(viewModel: DieselViewModel) {
                         currentScreen = Screen.Login
                     },
                     onSetupSuccess = {
-                        Toast.makeText(context, "Owner account created and logged in!", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            context,
+                            "Owner account created! Check your email to verify it.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
+                )
+                is Screen.ForceChangePassword -> ForceChangePasswordScreen(
+                    viewModel = viewModel,
+                    onLogout = { viewModel.logout() },
+                    onPasswordUpdated = {
+                        Toast.makeText(context, "Password updated successfully!", Toast.LENGTH_SHORT).show()
+                        currentScreen = Screen.OperatorDashboard
+                    }
+                )
+                is Screen.OwnerRecovery -> OwnerAccountRecoveryScreen(
+                    viewModel = viewModel,
+                    onBack = { currentScreen = Screen.AdminDashboard }
                 )
                 is Screen.OnboardingCreateOperator -> OnboardingCreateOperatorScreen(
                     viewModel = viewModel,
@@ -230,10 +255,12 @@ fun LoginScreen(
     onRegisterOwnerClick: () -> Unit,
     isLoading: Boolean = false,
     setupStatus: SetupStatus = SetupStatus.SetupRequired,
-    onRetrySetup: () -> Unit = {}
+    onRetrySetup: () -> Unit = {},
+    onForgotPasswordSubmit: (String, () -> Unit, (String) -> Unit) -> Unit = { _, onSent, _ -> onSent() }
 ) {
     var loginId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var showForgotPasswordDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -326,13 +353,15 @@ fun LoginScreen(
                 OutlinedTextField(
                     value = loginId,
                     onValueChange = { loginId = it; onClearError() },
-                    label = { Text("Login ID (e.g. owner)") },
+                    label = { Text("Login ID or Owner Email") },
                     leadingIcon = { Icon(Icons.Filled.Badge, contentDescription = null) },
                     supportingText = {
-                        if (loginId.isNotBlank()) {
+                        if (loginId.contains("@")) {
+                            Text("Signing in with email address")
+                        } else if (loginId.isNotBlank()) {
                             Text("Signs in as ${AuthUtils.loginIdToEmail(loginId)}")
                         } else {
-                            Text("Enter your simple Login ID")
+                            Text("Operators use Login ID; verified Owners use their email.")
                         }
                     },
                     modifier = Modifier
@@ -413,8 +442,34 @@ fun LoginScreen(
                         Text("First-Time Owner Setup")
                     }
                 }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                TextButton(
+                    onClick = { showForgotPasswordDialog = true },
+                    enabled = !isLoading,
+                    modifier = Modifier.testTag("forgot_password_link")
+                ) {
+                    Text("Owner: Forgot password?")
+                }
+
+                Text(
+                    text = "Operator: Forgot password? Contact your Owner.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
             }
         }
+    }
+
+    if (showForgotPasswordDialog) {
+        ForgotPasswordDialog(
+            initialInput = loginId,
+            isLoading = isLoading,
+            onDismiss = { showForgotPasswordDialog = false },
+            onSubmit = onForgotPasswordSubmit
+        )
     }
 }
 
@@ -793,6 +848,32 @@ fun OverviewTab(
                 Icon(Icons.Filled.PersonAdd, contentDescription = null)
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("Assign Operator ID", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { onNavigate(Screen.OwnerRecovery) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("overview_owner_recovery_button"),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
+            ) {
+                Icon(
+                    Icons.Filled.Security,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    "Owner Account Recovery Email",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
             }
         }
 
@@ -2529,7 +2610,10 @@ fun UsersMasterListScreen(
     val users = remember(rawUsers, currentUser) {
         rawUsers.filter { it.schoolId == currentUser?.schoolId }
     }
+    val isLoading by viewModel.isLoading.collectAsState()
     var userPendingDelete by remember { mutableStateOf<User?>(null) }
+    var userPendingReset by remember { mutableStateOf<User?>(null) }
+    var tempCredentialsResult by remember { mutableStateOf<OperatorResetResult?>(null) }
 
     Scaffold(
         topBar = {
@@ -2571,42 +2655,74 @@ fun UsersMasterListScreen(
                     val roleLabel = AuthUtils.displayRole(u.role)
                     val isOwner = AuthUtils.isOwnerRole(u.role)
                     Card(modifier = Modifier.fillMaxWidth()) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(u.userName, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                                Text("Login ID: ${u.loginId.ifBlank { AuthUtils.emailToLoginId(u.email) }}", style = MaterialTheme.typography.bodySmall)
-                                Text("Phone: ${u.mobileNumber}", style = MaterialTheme.typography.bodySmall)
-                                if (!u.employeeId.isNullOrBlank()) {
-                                    Text("Employee ID: ${u.employeeId}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(u.userName, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                                    Text("Login ID: ${u.loginId.ifBlank { AuthUtils.emailToLoginId(u.email) }}", style = MaterialTheme.typography.bodySmall)
+                                    Text("Phone: ${u.mobileNumber}", style = MaterialTheme.typography.bodySmall)
+                                    if (!u.employeeId.isNullOrBlank()) {
+                                        Text("Employee ID: ${u.employeeId}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            "Role: $roleLabel",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isOwner) Color(0xFF7B1FA2) else Color(0xFF00796B)
+                                        )
+                                        Text(
+                                            text = if (u.isActive) "Active" else "Inactive",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (u.isActive) Color(0xFF2E7D32) else Color(0xFFC62828)
+                                        )
+                                    }
+                                    if (u.mustChangePassword && u.isActive && !isOwner) {
+                                        Text(
+                                            text = "Password change required on first login",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFFE65100)
+                                        )
+                                    }
+                                    if (!u.replacedByUid.isNullOrBlank() && !isOwner) {
+                                        Text(
+                                            text = "Replaced via access reset (past entries preserved)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(
-                                        "Role: $roleLabel",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isOwner) Color(0xFF7B1FA2) else Color(0xFF00796B)
-                                    )
-                                    Text(
-                                        text = if (u.isActive) "Active" else "Inactive",
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                        color = if (u.isActive) Color(0xFF2E7D32) else Color(0xFFC62828)
-                                    )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { onNavigate(Screen.AddEditUser(u)) }) {
+                                        Icon(Icons.Filled.Edit, contentDescription = "Edit User", tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                    if (!isOwner && u.id != currentUser?.id) {
+                                        IconButton(onClick = { userPendingDelete = u }) {
+                                            Icon(Icons.Filled.Delete, contentDescription = "Delete Operator", tint = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
                                 }
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { onNavigate(Screen.AddEditUser(u)) }) {
-                                    Icon(Icons.Filled.Edit, contentDescription = "Edit User", tint = MaterialTheme.colorScheme.primary)
-                                }
-                                if (!isOwner && u.id != currentUser?.id) {
-                                    IconButton(onClick = { userPendingDelete = u }) {
-                                        Icon(Icons.Filled.Delete, contentDescription = "Delete Operator", tint = MaterialTheme.colorScheme.error)
-                                    }
+                            if (!isOwner && u.id != currentUser?.id) {
+                                OutlinedButton(
+                                    onClick = { userPendingReset = u },
+                                    enabled = !isLoading,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("reset_operator_access_button_${u.loginId}")
+                                ) {
+                                    Icon(Icons.Filled.LockReset, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Reset Operator access")
                                 }
                             }
                         }
@@ -2614,6 +2730,37 @@ fun UsersMasterListScreen(
                 }
             }
         }
+    }
+
+    userPendingReset?.let { target ->
+        ResetOperatorConfirmDialog(
+            targetOperator = target,
+            isLoading = isLoading,
+            onDismiss = { userPendingReset = null },
+            onConfirm = { newLoginId ->
+                viewModel.resetOperatorAccess(
+                    oldOperator = target,
+                    newLoginId = newLoginId,
+                    onSuccess = { resetResult ->
+                        userPendingReset = null
+                        tempCredentialsResult = resetResult
+                    },
+                    onError = { err ->
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    }
+                )
+            }
+        )
+    }
+
+    tempCredentialsResult?.let { result ->
+        OneTimeTempCredentialsDialog(
+            result = result,
+            onDone = {
+                // Clear temporary password from memory immediately after dismissal
+                tempCredentialsResult = null
+            }
+        )
     }
 
     userPendingDelete?.let { target ->
@@ -3128,20 +3275,6 @@ fun FlowRow(
     ) {
         content()
     }
-}
-
-@Composable
-fun RegisterOwnerScreen(
-    viewModel: DieselViewModel,
-    onBack: () -> Unit,
-    onRegisterSuccess: () -> Unit
-) {
-    FirstTimeOwnerSetupScreen(
-        viewModel = viewModel,
-        showBackButton = true,
-        onGoToLogin = onBack,
-        onSetupSuccess = onRegisterSuccess
-    )
 }
 
 @Composable
