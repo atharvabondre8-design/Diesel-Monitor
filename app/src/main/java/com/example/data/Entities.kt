@@ -63,6 +63,101 @@ data class OperatorResetResult(
 
 @Keep
 @IgnoreExtraProperties
+data class CustomFuelType(
+    @DocumentId val id: String = "",
+    val schoolId: String = "",
+    val name: String = "",
+    val unit: String = FuelTypeCatalog.UNIT_LITRES,
+    val createdByUid: String = "",
+    val createdAt: Long = 0L
+)
+
+data class FuelTypeOption(
+    val name: String,
+    val unit: String,
+    val isCustom: Boolean = false,
+    val customId: String = ""
+)
+
+object FuelTypeCatalog {
+    const val DEFAULT_FUEL_TYPE = "Diesel"
+    const val UNIT_LITRES = "L"
+    const val UNIT_KG = "kg"
+    const val UNIT_KWH = "kWh"
+    const val UNIT_UNITS = "units"
+
+    val AVAILABLE_UNITS = listOf(UNIT_LITRES, UNIT_KG, UNIT_KWH, UNIT_UNITS)
+
+    val BUILT_IN: List<FuelTypeOption> = listOf(
+        FuelTypeOption(name = "Diesel", unit = UNIT_LITRES),
+        FuelTypeOption(name = "Petrol", unit = UNIT_LITRES),
+        FuelTypeOption(name = "CNG", unit = UNIT_KG),
+        FuelTypeOption(name = "LPG", unit = UNIT_KG),
+        FuelTypeOption(name = "Electric (kWh)", unit = UNIT_KWH),
+        FuelTypeOption(name = "Other", unit = UNIT_UNITS)
+    )
+
+    fun normalizeFuelType(raw: String?): String {
+        return raw?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_FUEL_TYPE
+    }
+
+    fun allOptions(customTypes: List<CustomFuelType>): List<FuelTypeOption> {
+        val builtInNames = BUILT_IN.map { it.name.lowercase() }.toSet()
+        val customs = customTypes
+            .filter { it.name.isNotBlank() && it.name.trim().lowercase() !in builtInNames }
+            .sortedBy { it.name.lowercase() }
+            .map {
+                FuelTypeOption(
+                    name = it.name.trim(),
+                    unit = normalizeUnit(it.unit),
+                    isCustom = true,
+                    customId = it.id
+                )
+            }
+        return BUILT_IN + customs
+    }
+
+    fun normalizeUnit(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        return AVAILABLE_UNITS.firstOrNull { it.equals(trimmed, ignoreCase = true) }
+            ?: trimmed.ifEmpty { UNIT_UNITS }
+    }
+
+    fun unitFor(
+        fuelType: String?,
+        customTypes: List<CustomFuelType> = emptyList(),
+        explicitUnit: String? = null
+    ): String {
+        explicitUnit?.trim()?.takeIf { it.isNotEmpty() }?.let { return normalizeUnit(it) }
+        val normalized = normalizeFuelType(fuelType)
+        BUILT_IN.firstOrNull { it.name.equals(normalized, ignoreCase = true) }?.let { return it.unit }
+        customTypes.firstOrNull { it.name.equals(normalized, ignoreCase = true) }?.let { return normalizeUnit(it.unit) }
+        return if (normalized.equals(DEFAULT_FUEL_TYPE, ignoreCase = true)) UNIT_LITRES else UNIT_UNITS
+    }
+
+    fun unitLabel(unit: String): String = when {
+        unit.equals(UNIT_LITRES, ignoreCase = true) -> "Litres"
+        unit.equals(UNIT_KG, ignoreCase = true) -> "kg"
+        unit.equals(UNIT_KWH, ignoreCase = true) -> "kWh"
+        unit.equals(UNIT_UNITS, ignoreCase = true) -> "units"
+        else -> unit
+    }
+
+    fun efficiencyLabel(unit: String): String = when {
+        unit.equals(UNIT_LITRES, ignoreCase = true) -> "KM/L"
+        unit.equals(UNIT_KG, ignoreCase = true) -> "KM/kg"
+        unit.equals(UNIT_KWH, ignoreCase = true) -> "KM/kWh"
+        unit.equals(UNIT_UNITS, ignoreCase = true) -> "KM/unit"
+        else -> "KM/$unit"
+    }
+
+    fun isLiquidFuel(unit: String): Boolean = unit.equals(UNIT_LITRES, ignoreCase = true)
+
+    fun isBuiltIn(name: String): Boolean = BUILT_IN.any { it.name.equals(name.trim(), ignoreCase = true) }
+}
+
+@Keep
+@IgnoreExtraProperties
 data class DieselEntry(
     @DocumentId val id: String = "",
     val schoolId: String = "",
@@ -71,7 +166,7 @@ data class DieselEntry(
     val timestamp: Long = 0L, // epoch millis
     val busNumber: String = "",
     val driverName: String = "",
-    val dieselFilled: Double = 0.0, // Litres
+    val dieselFilled: Double = 0.0, // Quantity in fuel's unit (Litres, kg, kWh, units)
     val amountPaid: Double = 0.0,
     val dieselRate: Double = 0.0,
     val odometerReading: Double = 0.0,
@@ -86,8 +181,17 @@ data class DieselEntry(
     val isSoftDeleted: Boolean = false,
     @get:PropertyName("isLocked")
     @PropertyName("isLocked")
-    val isLocked: Boolean = false
-)
+    val isLocked: Boolean = false,
+    val fuelType: String = FuelTypeCatalog.DEFAULT_FUEL_TYPE,
+    val fuelUnit: String? = null
+) {
+    val effectiveFuelType: String
+        get() = FuelTypeCatalog.normalizeFuelType(fuelType)
+
+    fun effectiveUnit(customTypes: List<CustomFuelType> = emptyList()): String {
+        return FuelTypeCatalog.unitFor(fuelType, customTypes, fuelUnit)
+    }
+}
 
 @Keep
 @IgnoreExtraProperties

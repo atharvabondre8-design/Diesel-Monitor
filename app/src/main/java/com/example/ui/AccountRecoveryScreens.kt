@@ -380,7 +380,7 @@ fun OwnerAccountRecoveryScreen(
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                     )
                     Text(
-                        text = "Your account ID, buses, diesel entries, and Operators stay completely untouched. Firebase will send a verification link to confirm the new email.",
+                        text = "Your account ID, buses, fuel entries, and Operators stay completely untouched. Firebase will send a verification link to confirm the new email.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -547,7 +547,7 @@ fun ForceChangePasswordScreen(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "Welcome ${currentUser?.userName ?: ""}. Your account was issued a temporary password by the Owner. Set a new private password before accessing diesel logs.",
+                    text = "Welcome ${currentUser?.userName ?: ""}. Your account was issued a temporary password by the Owner. Set a new private password before accessing fuel logs.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -699,7 +699,7 @@ fun ResetOperatorConfirmDialog(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "• The old Login ID ($oldLoginId) will be marked inactive and blocked on all devices.\n• All past diesel entries created by this Operator stay intact and visible to you.\n• A new Login ID and temporary password will be generated and shown ONCE.\n• The Operator must set a new password at first login.",
+                    text = "• The old Login ID ($oldLoginId) will be marked inactive and blocked on all devices.\n• All past fuel entries created by this Operator stay intact and visible to you.\n• A new Login ID and temporary password will be generated and shown ONCE.\n• The Operator must set a new password at first login.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -802,7 +802,7 @@ fun OneTimeTempCredentialsDialog(
                 )
 
                 Text(
-                    text = "The Operator will be required to choose their own new password the first time they log in. Their old account is now inactive, and all previous diesel entries remain visible to you.",
+                    text = "The Operator will be required to choose their own new password the first time they log in. Their old account is now inactive, and all previous fuel entries remain visible to you.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

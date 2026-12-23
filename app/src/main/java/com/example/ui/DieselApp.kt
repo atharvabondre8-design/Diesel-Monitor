@@ -290,7 +290,7 @@ fun LoginScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = "DieselAudit Sentinel",
+            text = "Fuel Monitor",
             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
             color = MaterialTheme.colorScheme.onBackground
         )
@@ -482,8 +482,11 @@ fun AdminDashboardScreen(
 ) {
     val entriesList by viewModel.entries.collectAsState()
     val busesList by viewModel.buses.collectAsState()
+    val customFuelTypes by viewModel.customFuelTypes.collectAsState()
     val notificationsList by viewModel.notifications.collectAsState()
-    val calculationsMap = remember(entriesList) { viewModel.getCalculationsList(entriesList) }
+    val calculationsMap = remember(entriesList, customFuelTypes) {
+        viewModel.getCalculationsList(entriesList, customFuelTypes)
+    }
 
     var selectedTab by remember { mutableIntStateOf(0) }
 
@@ -492,8 +495,8 @@ fun AdminDashboardScreen(
             LargeTopAppBar(
                 title = {
                     Column {
-                        Text("Fuel Sentinel Dashboard", fontWeight = FontWeight.Bold)
-                        Text("Remote Diesel Audit Console", style = MaterialTheme.typography.bodySmall)
+                        Text("Fuel Monitor Dashboard", fontWeight = FontWeight.Bold)
+                        Text("Remote Fuel Audit Console", style = MaterialTheme.typography.bodySmall)
                     }
                 },
                 actions = {
@@ -586,7 +589,7 @@ fun AdminDashboardScreen(
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer
             ) {
-                Icon(Icons.Filled.LocalGasStation, contentDescription = "Record Diesel Fill")
+                Icon(Icons.Filled.LocalGasStation, contentDescription = "Record Fuel Fill")
             }
         }
     ) { innerPadding ->
@@ -615,41 +618,41 @@ fun OverviewTab(
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
+    val customFuelTypes by viewModel.customFuelTypes.collectAsState()
+    var showManageFuelTypes by remember { mutableStateOf(false) }
+    var breakdownPeriod by remember { mutableStateOf("Month") } // "Month" or "All Time"
 
-    // Calculations for overall KPIs
+    // Calculations for overall KPIs (unit-safe across mixed fuel types)
     val totalBuses = buses.size
     val activeBuses = buses.count { it.isActive }
-    
+
     val todayDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
     val currentYearMonth = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
-    val currentYear = SimpleDateFormat("yyyy", Locale.US).format(Date())
 
-    val dieselToday = entries.filter { it.entryDate == todayDateStr }.sumOf { it.dieselFilled }
-    val dieselThisMonth = entries.filter { it.entryDate.startsWith(currentYearMonth) }.sumOf { it.dieselFilled }
-    val dieselThisYear = entries.filter { it.entryDate.startsWith(currentYear) }.sumOf { it.dieselFilled }
-    val totalCost = entries.sumOf { it.amountPaid }
-
-    // Average Mileage calculation across entries
-    val entriesWithCalculations = entries.mapNotNull { calculationsMap[it.id] }.filter { it.hasPrevious }
-    val averageMileage = if (entriesWithCalculations.isNotEmpty()) {
-        entriesWithCalculations.map { it.mileage }.average()
-    } else {
-        0.0
+    val monthEntries = remember(entries, currentYearMonth) {
+        entries.filter { it.entryDate.startsWith(currentYearMonth) }
     }
+    val costToday = entries.filter { it.entryDate == todayDateStr }.sumOf { it.amountPaid }
+    val costThisMonth = monthEntries.sumOf { it.amountPaid }
+    val totalDistanceAll = entries.mapNotNull { calculationsMap[it.id] }
+        .filter { it.hasPrevious }
+        .sumOf { it.distanceTravelled }
+    val totalCostAll = entries.sumOf { it.amountPaid }
 
-    // Bus Analytics
-    val busConsumption = entries.groupBy { it.busNumber }
-        .mapValues { (_, list) -> list.sumOf { it.dieselFilled } }
-    val highestConsumingBus = busConsumption.maxByOrNull { it.value }?.key ?: "N/A"
+    val breakdownEntries = if (breakdownPeriod == "Month") monthEntries else entries
+    val fuelBreakdown = remember(breakdownEntries, calculationsMap, customFuelTypes) {
+        viewModel.getFuelBreakdown(breakdownEntries, calculationsMap, customFuelTypes)
+    }
+    val breakdownSpend = breakdownEntries.sumOf { it.amountPaid }
+    val breakdownDistance = breakdownEntries.mapNotNull { calculationsMap[it.id] }
+        .filter { it.hasPrevious }
+        .sumOf { it.distanceTravelled }
 
-    val busMileages = entries.groupBy { it.busNumber }
-        .mapValues { (_, list) ->
-            val calcs = list.mapNotNull { calculationsMap[it.id] }.filter { it.hasPrevious }
-            if (calcs.isNotEmpty()) calcs.map { it.mileage }.average() else 0.0
-        }.filter { it.value > 0.0 }
-    
-    val lowestMileageBus = busMileages.minByOrNull { it.value }?.key ?: "N/A"
-    val lowestMileageVal = busMileages[lowestMileageBus] ?: 0.0
+    // Bus Analytics (unit-safe: expenditure in INR)
+    val busSpend = entries.groupBy { it.busNumber }
+        .mapValues { (_, list) -> list.sumOf { it.amountPaid } }
+    val highestSpendingBus = busSpend.maxByOrNull { it.value }?.key ?: "N/A"
+    val fuelTypesUsedCount = entries.map { it.effectiveFuelType }.distinct().size
 
     Column(
         modifier = Modifier
@@ -723,7 +726,7 @@ fun OverviewTab(
             )
             KpiCard(
                 title = "Fuel Cost Today",
-                value = "₹${String.format("%,.1f", entries.filter { it.entryDate == todayDateStr }.sumOf { it.amountPaid })}",
+                value = "₹${String.format(Locale.US, "%,.1f", costToday)}",
                 icon = Icons.Filled.CurrencyRupee,
                 backgroundColor = Color(0xFFD32F2F),
                 modifier = Modifier.weight(1f)
@@ -734,15 +737,15 @@ fun OverviewTab(
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             KpiCard(
-                title = "Diesel (Month)",
-                value = "${String.format("%,.1f", dieselThisMonth)} Litres",
+                title = "Fuel Cost (Month)",
+                value = "₹${String.format(Locale.US, "%,.0f", costThisMonth)}",
                 icon = Icons.Filled.LocalGasStation,
                 backgroundColor = Color(0xFFF9A825),
                 modifier = Modifier.weight(1f)
             )
             KpiCard(
-                title = "Average Mileage",
-                value = if (averageMileage > 0) "${String.format("%.2f", averageMileage)} KM/L" else "N/A",
+                title = "Refills (Month)",
+                value = "${monthEntries.size} ($fuelTypesUsedCount ${if (fuelTypesUsedCount == 1) "fuel" else "fuels"})",
                 icon = Icons.Filled.Speed,
                 backgroundColor = Color(0xFF303F9F),
                 modifier = Modifier.weight(1f)
@@ -753,20 +756,44 @@ fun OverviewTab(
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             KpiCard(
-                title = "Max Consuming",
-                value = highestConsumingBus,
+                title = "Top Spend Bus",
+                value = highestSpendingBus,
                 icon = Icons.Filled.TrendingUp,
                 backgroundColor = Color(0xFF7B1FA2),
                 modifier = Modifier.weight(1f)
             )
             KpiCard(
-                title = "Worst Mileage",
-                value = if (lowestMileageVal > 0) "$lowestMileageBus (${String.format("%.1f", lowestMileageVal)})" else "N/A",
-                icon = Icons.Filled.TrendingDown,
+                title = "Total Spend / KM",
+                value = if (totalDistanceAll > 0) "₹${String.format(Locale.US, "%.1f", totalCostAll / totalDistanceAll)}/KM" else "N/A",
+                icon = Icons.Filled.Route,
                 backgroundColor = Color(0xFFE64A19),
                 modifier = Modifier.weight(1f)
             )
         }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            listOf("Month" to "This Month", "All Time" to "All Time").forEach { (key, label) ->
+                FilterChip(
+                    selected = breakdownPeriod == key,
+                    onClick = { breakdownPeriod = key },
+                    label = { Text(label) }
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        FuelBreakdownSection(
+            summaries = fuelBreakdown,
+            totalSpend = breakdownSpend,
+            totalRefills = breakdownEntries.size,
+            totalDistance = breakdownDistance,
+            title = if (breakdownPeriod == "Month") "This Month by Fuel Type" else "All-Time by Fuel Type"
+        )
 
         Spacer(modifier = Modifier.height(24.dp))
 
@@ -857,9 +884,20 @@ fun OverviewTab(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Button(
+                onClick = { showManageFuelTypes = true },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("overview_manage_fuel_types_button"),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+            ) {
+                Icon(Icons.Filled.LocalGasStation, contentDescription = null)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Fuel Types", style = MaterialTheme.typography.labelSmall)
+            }
+            Button(
                 onClick = { onNavigate(Screen.OwnerRecovery) },
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .weight(1f)
                     .testTag("overview_owner_recovery_button"),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
             ) {
@@ -868,10 +906,10 @@ fun OverviewTab(
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onTertiaryContainer
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    "Owner Account Recovery Email",
-                    style = MaterialTheme.typography.labelMedium,
+                    "Recovery Email",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onTertiaryContainer
                 )
             }
@@ -881,7 +919,7 @@ fun OverviewTab(
 
         // Visual Data Charts (Custom drawing in Jetpack Compose)
         Text(
-            text = "Bus-wise Consumption (Litres)",
+            text = "Bus-wise Fuel Spend (INR)",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(bottom = 12.dp)
@@ -892,7 +930,7 @@ fun OverviewTab(
             shape = RoundedCornerShape(16.dp)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                if (busConsumption.isEmpty()) {
+                if (busSpend.isEmpty()) {
                     Text("No fuel fills recorded yet to display charts.", style = MaterialTheme.typography.bodyMedium)
                 } else {
                     Row(
@@ -902,7 +940,7 @@ fun OverviewTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         DonutChart(
-                            data = busConsumption.toList(),
+                            data = busSpend.toList(),
                             modifier = Modifier
                                 .weight(1f)
                                 .size(130.dp)
@@ -916,7 +954,7 @@ fun OverviewTab(
                                 Color(0xFF6750A4), Color(0xFF625B71), Color(0xFF7D5260),
                                 Color(0xFFB3261E), Color(0xFFE91E63), Color(0xFF9C27B0)
                             )
-                            busConsumption.toList().take(5).forEachIndexed { idx, pair ->
+                            busSpend.toList().sortedByDescending { it.second }.take(5).forEachIndexed { idx, pair ->
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Box(
                                         modifier = Modifier
@@ -926,7 +964,7 @@ fun OverviewTab(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "${pair.first}: ${pair.second.toInt()}L",
+                                        text = "${pair.first}: ₹${String.format(Locale.US, "%,.0f", pair.second)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -1010,6 +1048,19 @@ fun OverviewTab(
                 }
             }
         }
+    }
+
+    if (showManageFuelTypes) {
+        ManageFuelTypesDialog(
+            customFuelTypes = customFuelTypes,
+            onAddFuelType = { name, unit, done ->
+                viewModel.addCustomFuelType(name, unit, done)
+            },
+            onDeleteFuelType = { custom, done ->
+                viewModel.deleteCustomFuelType(custom, done)
+            },
+            onDismiss = { showManageFuelTypes = false }
+        )
     }
 }
 
@@ -1261,9 +1312,12 @@ fun OperatorDashboardScreen(
 ) {
     val entriesList by viewModel.entries.collectAsState()
     val busesList by viewModel.buses.collectAsState()
-    val calculationsMap = remember(entriesList) { viewModel.getCalculationsList(entriesList) }
+    val customFuelTypes by viewModel.customFuelTypes.collectAsState()
+    val calculationsMap = remember(entriesList, customFuelTypes) {
+        viewModel.getCalculationsList(entriesList, customFuelTypes)
+    }
 
-    // Operators can view their school's diesel entries and add new ones
+    // Operators can view their school's fuel entries and add new ones
     val currentUser by viewModel.currentUser.collectAsState()
     val ownEntries = remember(entriesList, currentUser) {
         entriesList.filter {
@@ -1318,7 +1372,7 @@ fun OperatorDashboardScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "Authorized to add and view daily diesel entries. Contact the Owner for edits or account changes.",
+                        "Authorized to add and view daily fuel entries. Contact the Owner for edits or account changes.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Spacer(modifier = Modifier.height(12.dp))
@@ -1349,7 +1403,7 @@ fun OperatorDashboardScreen(
                         .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("No diesel entries found.")
+                    Text("No fuel entries found.")
                 }
             } else {
                 LazyColumn(
@@ -1358,6 +1412,9 @@ fun OperatorDashboardScreen(
                 ) {
                     items(ownEntries) { entry ->
                         val calcs = calculationsMap[entry.id] ?: EntryCalculations(0.0, 0.0, 0.0, false)
+                        val entryFuel = entry.effectiveFuelType
+                        val entryUnit = entry.effectiveUnit(customFuelTypes)
+                        val effLabel = FuelTypeCatalog.efficiencyLabel(entryUnit)
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp)
@@ -1369,11 +1426,17 @@ fun OperatorDashboardScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column {
-                                        Text(
-                                            entry.busNumber,
-                                            fontWeight = FontWeight.Bold,
-                                            style = MaterialTheme.typography.titleSmall
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                entry.busNumber,
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.titleSmall
+                                            )
+                                            FuelTypeBadge(fuelType = entryFuel)
+                                        }
                                         Text(
                                             "Bill: ${entry.billNumber} | Date: ${entry.entryDate}",
                                             style = MaterialTheme.typography.bodySmall
@@ -1397,20 +1460,21 @@ fun OperatorDashboardScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Column {
-                                        Text("Filled: ${entry.dieselFilled} Litres", style = MaterialTheme.typography.bodySmall)
-                                        Text("Paid: ₹${String.format("%.1f", entry.amountPaid)}", style = MaterialTheme.typography.bodySmall)
+                                        Text("Filled: ${entry.dieselFilled} ${FuelTypeCatalog.unitLabel(entryUnit)}", style = MaterialTheme.typography.bodySmall)
+                                        Text("Paid: ₹${String.format(Locale.US, "%.1f", entry.amountPaid)}", style = MaterialTheme.typography.bodySmall)
                                     }
                                     Column(horizontalAlignment = Alignment.End) {
                                         Text("Odometer: ${entry.odometerReading} KM", style = MaterialTheme.typography.bodySmall)
                                         if (calcs.hasPrevious) {
+                                            val isLowLiquid = FuelTypeCatalog.isLiquidFuel(entryUnit) && calcs.mileage < 4.0
                                             Text(
-                                                "Mileage: ${String.format("%.2f", calcs.mileage)} KM/L",
+                                                "Efficiency: ${String.format(Locale.US, "%.2f", calcs.mileage)} $effLabel",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (calcs.mileage < 4.0) Color.Red else Color.Unspecified
+                                                color = if (isLowLiquid) Color.Red else Color.Unspecified
                                             )
                                         } else {
-                                            Text("Mileage: N/A (First entry)", style = MaterialTheme.typography.bodySmall)
+                                            Text("Efficiency: N/A (First entry)", style = MaterialTheme.typography.bodySmall)
                                         }
                                     }
                                 }
@@ -1423,18 +1487,21 @@ fun OperatorDashboardScreen(
     }
 
     viewingEntry?.let { entry ->
+        val entryFuel = entry.effectiveFuelType
+        val entryUnit = entry.effectiveUnit(customFuelTypes)
         AlertDialog(
             onDismissRequest = { viewingEntry = null },
             title = { Text("${entry.busNumber} • Bill ${entry.billNumber}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Fuel Type: $entryFuel", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                     Text("Date: ${entry.entryDate} ${entry.entryTime}", style = MaterialTheme.typography.bodySmall)
                     Text("Driver: ${entry.driverName}", style = MaterialTheme.typography.bodySmall)
-                    Text("Diesel Filled: ${entry.dieselFilled} L", style = MaterialTheme.typography.bodySmall)
-                    Text("Rate: ₹${entry.dieselRate}/L", style = MaterialTheme.typography.bodySmall)
+                    Text("Fuel Filled: ${entry.dieselFilled} ${FuelTypeCatalog.unitLabel(entryUnit)}", style = MaterialTheme.typography.bodySmall)
+                    Text("Rate: ₹${entry.dieselRate}/$entryUnit", style = MaterialTheme.typography.bodySmall)
                     Text("Amount Paid: ₹${String.format(Locale.US, "%.2f", entry.amountPaid)}", style = MaterialTheme.typography.bodySmall)
                     Text("Odometer: ${entry.odometerReading} KM", style = MaterialTheme.typography.bodySmall)
-                    Text("Petrol Pump: ${entry.petrolPumpName}", style = MaterialTheme.typography.bodySmall)
+                    Text("Fuel Station: ${entry.petrolPumpName}", style = MaterialTheme.typography.bodySmall)
                     if (entry.remarks.isNotBlank()) {
                         Text("Remarks: ${entry.remarks}", style = MaterialTheme.typography.bodySmall)
                     }
@@ -1459,10 +1526,21 @@ fun AddEditDieselEntryScreen(
     val coroutineScope = rememberCoroutineScope()
     val activeBuses by viewModel.activeBuses.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
+    val customFuelTypes by viewModel.customFuelTypes.collectAsState()
+    val fuelTypeOptions by viewModel.allFuelTypeOptions.collectAsState()
     val context = LocalContext.current
 
     var editReason by remember { mutableStateOf("") }
     var busNumber by remember { mutableStateOf(entryToEdit?.busNumber ?: "") }
+    var selectedFuelType by remember {
+        mutableStateOf(entryToEdit?.effectiveFuelType ?: FuelTypeCatalog.DEFAULT_FUEL_TYPE)
+    }
+    var selectedFuelUnit by remember {
+        mutableStateOf(
+            entryToEdit?.effectiveUnit(customFuelTypes)
+                ?: FuelTypeCatalog.unitFor(FuelTypeCatalog.DEFAULT_FUEL_TYPE, customFuelTypes)
+        )
+    }
     var entryDate by remember {
         mutableStateOf(
             entryToEdit?.entryDate ?: SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -1586,6 +1664,15 @@ fun AddEditDieselEntryScreen(
                 }
             }
 
+            FuelTypeDropdown(
+                selectedFuelType = selectedFuelType,
+                options = fuelTypeOptions,
+                onFuelTypeSelected = { option ->
+                    selectedFuelType = option.name
+                    selectedFuelUnit = option.unit
+                }
+            )
+
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = entryDate,
@@ -1613,14 +1700,14 @@ fun AddEditDieselEntryScreen(
                 OutlinedTextField(
                     value = dieselFilledStr,
                     onValueChange = { dieselFilledStr = it },
-                    label = { Text("Diesel (Litres) *") },
+                    label = { Text("Quantity ($selectedFuelUnit) *") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedTextField(
                     value = dieselRateStr,
                     onValueChange = { dieselRateStr = it },
-                    label = { Text("Rate per Litre *") },
+                    label = { Text("Rate per $selectedFuelUnit *") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.weight(1f)
                 )
@@ -1650,7 +1737,7 @@ fun AddEditDieselEntryScreen(
             OutlinedTextField(
                 value = petrolPumpName,
                 onValueChange = { petrolPumpName = it },
-                label = { Text("Petrol Pump Name *") },
+                label = { Text("Fuel Station / Pump Name *") },
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -1758,7 +1845,9 @@ fun AddEditDieselEntryScreen(
                                     petrolPumpName = petrolPumpName,
                                     billNumber = billNumber,
                                     remarks = remarks,
-                                    gpsLocation = if (gpsLocation.isBlank()) null else gpsLocation
+                                    gpsLocation = if (gpsLocation.isBlank()) null else gpsLocation,
+                                    fuelType = selectedFuelType,
+                                    fuelUnit = selectedFuelUnit
                                 )
                             } else {
                                 if (editReason.isBlank()) {
@@ -1777,7 +1866,9 @@ fun AddEditDieselEntryScreen(
                                     petrolPumpName = petrolPumpName,
                                     billNumber = billNumber,
                                     remarks = remarks,
-                                    gpsLocation = if (gpsLocation.isBlank()) null else gpsLocation
+                                    gpsLocation = if (gpsLocation.isBlank()) null else gpsLocation,
+                                    fuelType = selectedFuelType,
+                                    fuelUnit = selectedFuelUnit
                                 )
                                 viewModel.updateDieselEntry(entryToEdit, updated, editReason)
                             }
@@ -1835,16 +1926,34 @@ fun ComparativeAnalyticsScreen(
 ) {
     val entriesList by viewModel.entries.collectAsState()
     val busesList by viewModel.buses.collectAsState()
-    val calculationsMap = remember(entriesList) { viewModel.getCalculationsList(entriesList) }
+    val customFuelTypes by viewModel.customFuelTypes.collectAsState()
+    val calculationsMap = remember(entriesList, customFuelTypes) {
+        viewModel.getCalculationsList(entriesList, customFuelTypes)
+    }
 
     val buses = remember(busesList) { busesList.map { it.busNumber } }
     var selectedBuses by remember { mutableStateOf(setOf<String>()) }
+    val availableFuelFilters = remember(entriesList, customFuelTypes) {
+        val usedTypes = entriesList.map { it.effectiveFuelType }.distinct()
+        val optionTypes = FuelTypeCatalog.allOptions(customFuelTypes).map { it.name }
+        listOf("All Fuels") + (optionTypes + usedTypes).distinct()
+    }
+    var selectedFuelFilter by remember { mutableStateOf("All Fuels") }
+    val isAllFuels = selectedFuelFilter == "All Fuels"
+    val activeUnit = remember(selectedFuelFilter, customFuelTypes) {
+        if (isAllFuels) "" else FuelTypeCatalog.unitFor(selectedFuelFilter, customFuelTypes)
+    }
 
-    // Analytics summary
-    val comparativeMetrics = remember(selectedBuses, entriesList) {
+    val filteredEntries = remember(entriesList, selectedFuelFilter) {
+        if (isAllFuels) entriesList
+        else entriesList.filter { it.effectiveFuelType.equals(selectedFuelFilter, ignoreCase = true) }
+    }
+
+    // Analytics summary (unit-safe when All Fuels is selected)
+    val comparativeMetrics = remember(selectedBuses, filteredEntries, calculationsMap) {
         selectedBuses.map { busNo ->
-            val busEntries = entriesList.filter { it.busNumber == busNo }
-            val totalLitres = busEntries.sumOf { it.dieselFilled }
+            val busEntries = filteredEntries.filter { it.busNumber == busNo }
+            val totalQty = busEntries.sumOf { it.dieselFilled }
             val totalPaid = busEntries.sumOf { it.amountPaid }
             val busCalcs = busEntries.mapNotNull { calculationsMap[it.id] }.filter { it.hasPrevious }
             val totalDistance = busCalcs.sumOf { it.distanceTravelled }
@@ -1854,7 +1963,8 @@ fun ComparativeAnalyticsScreen(
 
             BusCompMetric(
                 busNumber = busNo,
-                totalLitres = totalLitres,
+                totalQuantity = totalQty,
+                totalSpend = totalPaid,
                 totalDistance = totalDistance,
                 avgMileage = avgMileage,
                 avgCostPerKm = avgCostPerKm,
@@ -1888,6 +1998,25 @@ fun ComparativeAnalyticsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            Text(
+                "Filter by fuel type:",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                availableFuelFilters.forEach { fuel ->
+                    FilterChip(
+                        selected = selectedFuelFilter == fuel,
+                        onClick = { selectedFuelFilter = fuel },
+                        label = { Text(fuel) }
+                    )
+                }
+            }
+
             Text(
                 "Select buses to compare:",
                 style = MaterialTheme.typography.titleMedium,
@@ -1940,7 +2069,7 @@ fun ComparativeAnalyticsScreen(
                 }
             } else {
                 Text(
-                    "Side-by-side Fuel Usage comparison:",
+                    if (isAllFuels) "Side-by-side Fuel Spend comparison:" else "Side-by-side $selectedFuelFilter Usage comparison:",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -1952,23 +2081,32 @@ fun ComparativeAnalyticsScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            "Diesel Consumed (Litres)",
+                            if (isAllFuels) "Total Fuel Spend (INR — All Fuels Combined)"
+                            else "$selectedFuelFilter Consumed (${FuelTypeCatalog.unitLabel(activeUnit)})",
                             fontWeight = FontWeight.Bold,
                             style = MaterialTheme.typography.labelMedium
                         )
                         Spacer(modifier = Modifier.height(16.dp))
 
-                        val maxLitres = comparativeMetrics.maxOfOrNull { it.totalLitres } ?: 1.0
+                        val maxVal = comparativeMetrics.maxOfOrNull {
+                            if (isAllFuels) it.totalSpend else it.totalQuantity
+                        }?.takeIf { it > 0.0 } ?: 1.0
                         comparativeMetrics.forEach { metric ->
+                            val value = if (isAllFuels) metric.totalSpend else metric.totalQuantity
+                            val valueText = if (isAllFuels) {
+                                "₹${String.format(Locale.US, "%,.0f", value)}"
+                            } else {
+                                "${String.format(Locale.US, "%.1f", value)} $activeUnit"
+                            }
                             Column(modifier = Modifier.padding(vertical = 4.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(metric.busNumber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    Text("${String.format("%.1f", metric.totalLitres)} L", fontSize = 12.sp)
+                                    Text(valueText, fontSize = 12.sp)
                                 }
-                                val barFraction = (metric.totalLitres / maxLitres).toFloat().coerceIn(0.05f, 1f)
+                                val barFraction = (value / maxVal).toFloat().coerceIn(0.05f, 1f)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth(barFraction)
@@ -2000,25 +2138,40 @@ fun ComparativeAnalyticsScreen(
                         )
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        // Table header
+                        val effHeader = if (isAllFuels) "Spend" else FuelTypeCatalog.efficiencyLabel(activeUnit)
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Bus", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 11.sp)
                             Text("Distance", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 11.sp, textAlign = TextAlign.End)
-                            Text("Avg MPG", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 11.sp, textAlign = TextAlign.End)
+                            Text(effHeader, modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 11.sp, textAlign = TextAlign.End)
                             Text("₹ / KM", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 11.sp, textAlign = TextAlign.End)
                             Text("Refills", modifier = Modifier.weight(0.7f), fontWeight = FontWeight.Bold, fontSize = 11.sp, textAlign = TextAlign.End)
                         }
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
                         comparativeMetrics.forEach { metric ->
+                            val midCell = if (isAllFuels) {
+                                "₹${String.format(Locale.US, "%,.0f", metric.totalSpend)}"
+                            } else if (metric.avgMileage > 0) {
+                                "${String.format(Locale.US, "%.2f", metric.avgMileage)}"
+                            } else {
+                                "N/A"
+                            }
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(metric.busNumber, modifier = Modifier.weight(1f), fontSize = 12.sp)
                                 Text("${metric.totalDistance.toInt()} KM", modifier = Modifier.weight(1f), fontSize = 12.sp, textAlign = TextAlign.End)
-                                Text("${String.format("%.2f", metric.avgMileage)} KM/L", modifier = Modifier.weight(1f), fontSize = 12.sp, textAlign = TextAlign.End)
-                                Text("₹${String.format("%.1f", metric.avgCostPerKm)}", modifier = Modifier.weight(1f), fontSize = 12.sp, textAlign = TextAlign.End)
+                                Text(midCell, modifier = Modifier.weight(1f), fontSize = 12.sp, textAlign = TextAlign.End)
+                                Text("₹${String.format(Locale.US, "%.1f", metric.avgCostPerKm)}", modifier = Modifier.weight(1f), fontSize = 12.sp, textAlign = TextAlign.End)
                                 Text("${metric.refills}", modifier = Modifier.weight(0.7f), fontSize = 12.sp, textAlign = TextAlign.End)
                             }
                             HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.surfaceVariant)
+                        }
+                        if (isAllFuels) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                "Tip: Pick a single fuel type above to compare exact efficiency (${FuelTypeCatalog.efficiencyLabel("L")}, ${FuelTypeCatalog.efficiencyLabel("kg")}, ${FuelTypeCatalog.efficiencyLabel("kWh")}).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -2029,7 +2182,8 @@ fun ComparativeAnalyticsScreen(
 
 data class BusCompMetric(
     val busNumber: String,
-    val totalLitres: Double,
+    val totalQuantity: Double,
+    val totalSpend: Double,
     val totalDistance: Double,
     val avgMileage: Double,
     val avgCostPerKm: Double,
@@ -2043,35 +2197,57 @@ fun ReportsScreen(
     onBack: () -> Unit
 ) {
     val entriesList by viewModel.entries.collectAsState()
-    val calculationsMap = remember(entriesList) { viewModel.getCalculationsList(entriesList) }
+    val customFuelTypes by viewModel.customFuelTypes.collectAsState()
+    val calculationsMap = remember(entriesList, customFuelTypes) {
+        viewModel.getCalculationsList(entriesList, customFuelTypes)
+    }
     val context = LocalContext.current
 
     var filterBus by remember { mutableStateOf("All Buses") }
-    var filterPump by remember { mutableStateOf("All Pumps") }
-    var reportType by remember { mutableStateOf("Monthly Report") } // "Daily", "Weekly", "Monthly", "Exception"
+    var filterPump by remember { mutableStateOf("All Stations") }
+    var filterFuelType by remember { mutableStateOf("All Fuel Types") }
+    var reportType by remember { mutableStateOf("Monthly Report") } // "Monthly Report", "Exception Report"
 
     val pumps = remember(entriesList) {
-        listOf("All Pumps") + entriesList.map { it.petrolPumpName }.distinct()
+        listOf("All Stations") + entriesList.map { it.petrolPumpName }.distinct()
     }
     val buses = remember(viewModel.buses.collectAsState().value) {
         listOf("All Buses") + viewModel.buses.value.map { it.busNumber }
     }
+    val fuelTypes = remember(entriesList, customFuelTypes) {
+        val usedTypes = entriesList.map { it.effectiveFuelType }.distinct()
+        val optionTypes = FuelTypeCatalog.allOptions(customFuelTypes).map { it.name }
+        listOf("All Fuel Types") + (optionTypes + usedTypes).distinct()
+    }
 
     // Filtered lists for report compilation
-    val filteredReports = remember(filterBus, filterPump, reportType, entriesList) {
+    val filteredReports = remember(filterBus, filterPump, filterFuelType, reportType, entriesList, calculationsMap) {
         entriesList.filter { entry ->
             val matchesBus = filterBus == "All Buses" || entry.busNumber == filterBus
-            val matchesPump = filterPump == "All Pumps" || entry.petrolPumpName == filterPump
+            val matchesPump = filterPump == "All Stations" || entry.petrolPumpName == filterPump
+            val matchesFuel = filterFuelType == "All Fuel Types" ||
+                entry.effectiveFuelType.equals(filterFuelType, ignoreCase = true)
             val matchesType = when (reportType) {
                 "Exception Report" -> {
                     val calcs = calculationsMap[entry.id]
-                    calcs != null && calcs.hasPrevious && calcs.mileage < 4.0
+                    calcs != null &&
+                        calcs.hasPrevious &&
+                        FuelTypeCatalog.isLiquidFuel(calcs.unit) &&
+                        calcs.mileage < 4.0
                 }
                 else -> true
             }
-            matchesBus && matchesPump && matchesType
+            matchesBus && matchesPump && matchesFuel && matchesType
         }
     }
+
+    val filteredBreakdown = remember(filteredReports, calculationsMap, customFuelTypes) {
+        viewModel.getFuelBreakdown(filteredReports, calculationsMap, customFuelTypes)
+    }
+    val filteredSpend = filteredReports.sumOf { it.amountPaid }
+    val filteredDistance = filteredReports.mapNotNull { calculationsMap[it.id] }
+        .filter { it.hasPrevious }
+        .sumOf { it.distanceTravelled }
 
     Scaffold(
         topBar = {
@@ -2122,6 +2298,30 @@ fun ReportsScreen(
                         }
                     }
 
+                    // Fuel Type filter dropdown
+                    var expandedFuel by remember { mutableStateOf(false) }
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = filterFuelType,
+                            onValueChange = {},
+                            label = { Text("Fuel Type Filter") },
+                            readOnly = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("reports_fuel_type_filter"),
+                            trailingIcon = {
+                                IconButton(onClick = { expandedFuel = true }) {
+                                    Icon(Icons.Filled.ArrowDropDown, contentDescription = "Select Fuel Type")
+                                }
+                            }
+                        )
+                        DropdownMenu(expanded = expandedFuel, onDismissRequest = { expandedFuel = false }, modifier = Modifier.fillMaxWidth()) {
+                            fuelTypes.forEach { fuel ->
+                                DropdownMenuItem(text = { Text(fuel) }, onClick = { filterFuelType = fuel; expandedFuel = false })
+                            }
+                        }
+                    }
+
                     // Bus selection dropdown
                     var expandedBus by remember { mutableStateOf(false) }
                     Box(modifier = Modifier.fillMaxWidth()) {
@@ -2144,18 +2344,18 @@ fun ReportsScreen(
                         }
                     }
 
-                    // Pump selection dropdown
+                    // Station selection dropdown
                     var expandedPump by remember { mutableStateOf(false) }
                     Box(modifier = Modifier.fillMaxWidth()) {
                         OutlinedTextField(
                             value = filterPump,
                             onValueChange = {},
-                            label = { Text("Petrol Pump Filter") },
+                            label = { Text("Fuel Station / Pump Filter") },
                             readOnly = true,
                             modifier = Modifier.fillMaxWidth(),
                             trailingIcon = {
                                 IconButton(onClick = { expandedPump = true }) {
-                                    Icon(Icons.Filled.ArrowDropDown, contentDescription = "Select Pump")
+                                    Icon(Icons.Filled.ArrowDropDown, contentDescription = "Select Fuel Station")
                                 }
                             }
                         )
@@ -2168,6 +2368,15 @@ fun ReportsScreen(
                 }
             }
 
+            // Summary: Combined + Per Fuel Type
+            FuelBreakdownSection(
+                summaries = filteredBreakdown,
+                totalSpend = filteredSpend,
+                totalRefills = filteredReports.size,
+                totalDistance = filteredDistance,
+                title = "Summary (Combined & Per Fuel Type)"
+            )
+
             // Export Actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2178,7 +2387,7 @@ fun ReportsScreen(
                         Toast.makeText(context, "Exporting report to Excel...\nSaved in /Downloads/FuelReport.xlsx", Toast.LENGTH_LONG).show()
                     },
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E824C)) // green
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E824C))
                 ) {
                     Icon(Icons.Filled.Download, contentDescription = null)
                     Spacer(modifier = Modifier.width(4.dp))
@@ -2189,7 +2398,7 @@ fun ReportsScreen(
                         Toast.makeText(context, "Exporting report to PDF...\nSaved in /Downloads/FuelReport.pdf", Toast.LENGTH_LONG).show()
                     },
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC0392B)) // red
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC0392B))
                 ) {
                     Icon(Icons.Filled.PictureAsPdf, contentDescription = null)
                     Spacer(modifier = Modifier.width(4.dp))
@@ -2218,6 +2427,9 @@ fun ReportsScreen(
                     Column(modifier = Modifier.padding(12.dp)) {
                         filteredReports.forEach { entry ->
                             val calcs = calculationsMap[entry.id] ?: EntryCalculations(0.0, 0.0, 0.0, false)
+                            val entryFuel = entry.effectiveFuelType
+                            val entryUnit = entry.effectiveUnit(customFuelTypes)
+                            val effLabel = FuelTypeCatalog.efficiencyLabel(entryUnit)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2226,22 +2438,29 @@ fun ReportsScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1.5f)) {
-                                    Text(entry.busNumber, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(entry.busNumber, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        FuelTypeBadge(fuelType = entryFuel)
+                                    }
                                     Text("Bill: ${entry.billNumber} | Date: ${entry.entryDate}", fontSize = 11.sp, color = Color.Gray)
-                                    Text("Pump: ${entry.petrolPumpName}", fontSize = 11.sp, color = Color.Gray)
+                                    Text("Station: ${entry.petrolPumpName}", fontSize = 11.sp, color = Color.Gray)
                                 }
                                 Column(
                                     modifier = Modifier.weight(1f),
                                     horizontalAlignment = Alignment.End
                                 ) {
-                                    Text("₹${String.format("%,.1f", entry.amountPaid)}", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    Text("${entry.dieselFilled}L @ ₹${entry.dieselRate}", fontSize = 11.sp, color = Color.Gray)
+                                    Text("₹${String.format(Locale.US, "%,.1f", entry.amountPaid)}", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text("${entry.dieselFilled} $entryUnit @ ₹${entry.dieselRate}/$entryUnit", fontSize = 11.sp, color = Color.Gray)
                                     if (calcs.hasPrevious) {
+                                        val isLowLiquid = FuelTypeCatalog.isLiquidFuel(entryUnit) && calcs.mileage < 4.0
                                         Text(
-                                            "Mileage: ${String.format("%.2f", calcs.mileage)} KM/L",
+                                            "Eff: ${String.format(Locale.US, "%.2f", calcs.mileage)} $effLabel",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
-                                            color = if (calcs.mileage < 4.0) Color.Red else Color(0xFF00796B)
+                                            color = if (isLowLiquid) Color.Red else Color(0xFF00796B)
                                         )
                                     }
                                 }
@@ -3424,7 +3643,7 @@ fun OnboardingCreateOperatorScreen(
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "Welcome! Before you begin, please create your first Operator account. This Operator will be responsible for entering the daily diesel consumption details for your school's buses. You can add more Operators later from the User Management section.",
+                                text = "Welcome! Before you begin, please create your first Operator account. This Operator will be responsible for entering the daily fuel consumption details for your school's buses. You can add more Operators later from the User Management section.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )

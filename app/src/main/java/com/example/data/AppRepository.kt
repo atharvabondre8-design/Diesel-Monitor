@@ -1073,6 +1073,56 @@ class AppRepository(context: Context) {
         }
     }
 
+    // --- Custom Fuel Types ---
+    fun observeCustomFuelTypes(schoolId: String): Flow<List<CustomFuelType>> {
+        val db = firestore ?: return emptyFlow()
+        if (schoolId.isBlank()) return emptyFlow()
+        return callbackFlow {
+            val registration = db.collection(COLLECTION_FUEL_TYPES)
+                .whereEqualTo("schoolId", schoolId)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        close(error)
+                        return@addSnapshotListener
+                    }
+                    val list = snapshot?.documents
+                        ?.map { it.toCustomFuelType() }
+                        ?.filter { it.name.isNotBlank() }
+                        ?.sortedBy { it.name.lowercase() }
+                        ?: emptyList()
+                    trySend(list)
+                }
+            awaitClose { registration.remove() }
+        }
+    }
+
+    suspend fun insertCustomFuelType(fuelType: CustomFuelType): Result<String> {
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        return try {
+            val docRef = db.collection(COLLECTION_FUEL_TYPES).document()
+            val payload = fuelType.copy(id = docRef.id).toMap()
+            docRef.set(payload).awaitResult()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        }
+    }
+
+    suspend fun deleteCustomFuelType(fuelType: CustomFuelType): Result<Unit> {
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        if (fuelType.id.isBlank()) return Result.failure(IllegalArgumentException("Fuel type ID is missing."))
+        return try {
+            db.collection(COLLECTION_FUEL_TYPES).document(fuelType.id).delete().awaitResult()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        }
+    }
+
     // --- Safe Document Mappers ---
     private fun DocumentSnapshot.toUser(): User {
         val rawEmail = getString("email") ?: ""
@@ -1111,26 +1161,42 @@ class AppRepository(context: Context) {
         isActive = getBoolean("isActive") ?: getBoolean("active") ?: true
     )
 
-    private fun DocumentSnapshot.toDieselEntry(): DieselEntry = DieselEntry(
+    private fun DocumentSnapshot.toDieselEntry(): DieselEntry {
+        val rawFuelType = getString("fuelType")
+        val normalizedFuelType = FuelTypeCatalog.normalizeFuelType(rawFuelType)
+        val rawUnit = getString("fuelUnit")?.trim()?.takeIf { it.isNotEmpty() }
+        return DieselEntry(
+            id = id,
+            schoolId = getString("schoolId") ?: "",
+            entryDate = getString("entryDate") ?: "",
+            entryTime = getString("entryTime") ?: "",
+            timestamp = (get("timestamp") as? Number)?.toLong() ?: 0L,
+            busNumber = getString("busNumber") ?: "",
+            driverName = getString("driverName") ?: "",
+            dieselFilled = (get("dieselFilled") as? Number)?.toDouble() ?: 0.0,
+            amountPaid = (get("amountPaid") as? Number)?.toDouble() ?: 0.0,
+            dieselRate = (get("dieselRate") as? Number)?.toDouble() ?: 0.0,
+            odometerReading = (get("odometerReading") as? Number)?.toDouble() ?: 0.0,
+            petrolPumpName = getString("petrolPumpName") ?: "",
+            billNumber = getString("billNumber") ?: "",
+            remarks = getString("remarks") ?: "",
+            createdBy = getString("createdBy") ?: "",
+            createdByUid = getString("createdByUid") ?: "",
+            gpsLocation = getString("gpsLocation"),
+            isSoftDeleted = getBoolean("isSoftDeleted") ?: getBoolean("softDeleted") ?: false,
+            isLocked = getBoolean("isLocked") ?: getBoolean("locked") ?: false,
+            fuelType = normalizedFuelType,
+            fuelUnit = rawUnit
+        )
+    }
+
+    private fun DocumentSnapshot.toCustomFuelType(): CustomFuelType = CustomFuelType(
         id = id,
         schoolId = getString("schoolId") ?: "",
-        entryDate = getString("entryDate") ?: "",
-        entryTime = getString("entryTime") ?: "",
-        timestamp = (get("timestamp") as? Number)?.toLong() ?: 0L,
-        busNumber = getString("busNumber") ?: "",
-        driverName = getString("driverName") ?: "",
-        dieselFilled = (get("dieselFilled") as? Number)?.toDouble() ?: 0.0,
-        amountPaid = (get("amountPaid") as? Number)?.toDouble() ?: 0.0,
-        dieselRate = (get("dieselRate") as? Number)?.toDouble() ?: 0.0,
-        odometerReading = (get("odometerReading") as? Number)?.toDouble() ?: 0.0,
-        petrolPumpName = getString("petrolPumpName") ?: "",
-        billNumber = getString("billNumber") ?: "",
-        remarks = getString("remarks") ?: "",
-        createdBy = getString("createdBy") ?: "",
+        name = getString("name") ?: "",
+        unit = FuelTypeCatalog.normalizeUnit(getString("unit")),
         createdByUid = getString("createdByUid") ?: "",
-        gpsLocation = getString("gpsLocation"),
-        isSoftDeleted = getBoolean("isSoftDeleted") ?: getBoolean("softDeleted") ?: false,
-        isLocked = getBoolean("isLocked") ?: getBoolean("locked") ?: false
+        createdAt = (get("createdAt") as? Number)?.toLong() ?: 0L
     )
 
     private fun DocumentSnapshot.toAuditLog(): AuditLog = AuditLog(
@@ -1175,13 +1241,25 @@ class AppRepository(context: Context) {
             "createdBy" to createdBy,
             "createdByUid" to createdByUid,
             "isSoftDeleted" to isSoftDeleted,
-            "isLocked" to isLocked
+            "isLocked" to isLocked,
+            "fuelType" to FuelTypeCatalog.normalizeFuelType(fuelType)
         )
         if (!gpsLocation.isNullOrBlank()) {
             map["gpsLocation"] = gpsLocation
         }
+        if (!fuelUnit.isNullOrBlank()) {
+            map["fuelUnit"] = FuelTypeCatalog.normalizeUnit(fuelUnit)
+        }
         return map
     }
+
+    private fun CustomFuelType.toMap(): Map<String, Any> = hashMapOf(
+        "schoolId" to schoolId,
+        "name" to name.trim(),
+        "unit" to FuelTypeCatalog.normalizeUnit(unit),
+        "createdByUid" to createdByUid,
+        "createdAt" to createdAt
+    )
 
     private fun AuditLog.toMap(): Map<String, Any> = hashMapOf(
         "schoolId" to schoolId,
@@ -1205,5 +1283,6 @@ class AppRepository(context: Context) {
         const val COLLECTION_BUSES = "buses"
         const val COLLECTION_ENTRIES = "diesel_entries"
         const val COLLECTION_AUDIT_LOGS = "audit_logs"
+        const val COLLECTION_FUEL_TYPES = "fuel_types"
     }
 }

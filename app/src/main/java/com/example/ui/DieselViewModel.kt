@@ -61,6 +61,17 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
     private val _auditLogs = MutableStateFlow<List<AuditLog>>(emptyList())
     val auditLogs: StateFlow<List<AuditLog>> = _auditLogs.asStateFlow()
 
+    private val _customFuelTypes = MutableStateFlow<List<CustomFuelType>>(emptyList())
+    val customFuelTypes: StateFlow<List<CustomFuelType>> = _customFuelTypes.asStateFlow()
+
+    val allFuelTypeOptions: StateFlow<List<FuelTypeOption>> = _customFuelTypes
+        .map { FuelTypeCatalog.allOptions(it) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            FuelTypeCatalog.BUILT_IN
+        )
+
     // UI state notifications
     private val _notifications = MutableStateFlow<List<SystemNotification>>(emptyList())
     val notifications: StateFlow<List<SystemNotification>> = _notifications.asStateFlow()
@@ -146,6 +157,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             _entries.value = emptyList()
             _users.value = emptyList()
             _auditLogs.value = emptyList()
+            _customFuelTypes.value = emptyList()
             _isUsersLoaded.value = true
             return
         }
@@ -160,7 +172,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
                 .collect { _buses.value = it }
         }
 
-        // Diesel entries synced in real time for both Owner and Operator
+        // Fuel entries synced in real time for both Owner and Operator
         listenerJobs += viewModelScope.launch {
             repository.observeEntries(schoolId)
                 .catch { e ->
@@ -168,6 +180,16 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
                     _syncError.value = AuthUtils.mapAuthError(e)
                 }
                 .collect { _entries.value = it }
+        }
+
+        // Custom fuel types synced for both Owner and Operator dropdowns
+        listenerJobs += viewModelScope.launch {
+            repository.observeCustomFuelTypes(schoolId)
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    _syncError.value = AuthUtils.mapAuthError(e)
+                }
+                .collect { _customFuelTypes.value = it }
         }
 
         // Only Owner can read all school users and audit logs
@@ -213,6 +235,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         _users.value = emptyList()
         _entries.value = emptyList()
         _auditLogs.value = emptyList()
+        _customFuelTypes.value = emptyList()
         _isUsersLoaded.value = false
         _syncError.value = null
         _authError.value = message
@@ -548,7 +571,71 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         }
     }
 
-    // --- Diesel Entry Operations ---
+    // --- Custom Fuel Type Operations (Owner Only) ---
+    fun addCustomFuelType(
+        name: String,
+        unit: String,
+        onComplete: (String?) -> Unit
+    ) {
+        val owner = _currentUser.value
+        if (owner == null || !AuthUtils.isOwnerRole(owner.role)) {
+            onComplete("Only the Owner can add custom fuel types.")
+            return
+        }
+        val cleanName = name.trim()
+        val cleanUnit = FuelTypeCatalog.normalizeUnit(unit)
+        when {
+            cleanName.isBlank() -> {
+                onComplete("Fuel type name is required.")
+                return
+            }
+            cleanName.length > 40 -> {
+                onComplete("Fuel type name must be 40 characters or fewer.")
+                return
+            }
+            cleanUnit.isBlank() || cleanUnit.length > 16 -> {
+                onComplete("Please select a valid unit.")
+                return
+            }
+            FuelTypeCatalog.isBuiltIn(cleanName) -> {
+                onComplete("'$cleanName' is already a built-in fuel type.")
+                return
+            }
+            _customFuelTypes.value.any { it.name.equals(cleanName, ignoreCase = true) } -> {
+                onComplete("'$cleanName' already exists.")
+                return
+            }
+        }
+        viewModelScope.launch {
+            val result = repository.insertCustomFuelType(
+                CustomFuelType(
+                    schoolId = owner.schoolId,
+                    name = cleanName,
+                    unit = cleanUnit,
+                    createdByUid = owner.id,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+            onComplete(result.exceptionOrNull()?.message)
+        }
+    }
+
+    fun deleteCustomFuelType(
+        fuelType: CustomFuelType,
+        onComplete: (String?) -> Unit
+    ) {
+        val owner = _currentUser.value
+        if (owner == null || !AuthUtils.isOwnerRole(owner.role)) {
+            onComplete("Only the Owner can delete custom fuel types.")
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.deleteCustomFuelType(fuelType)
+            onComplete(result.exceptionOrNull()?.message)
+        }
+    }
+
+    // --- Fuel Entry Operations ---
     suspend fun addDieselEntry(
         entryDate: String,
         entryTime: String,
@@ -561,14 +648,19 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         petrolPumpName: String,
         billNumber: String,
         remarks: String,
-        gpsLocation: String? = null
+        gpsLocation: String? = null,
+        fuelType: String = FuelTypeCatalog.DEFAULT_FUEL_TYPE,
+        fuelUnit: String? = null
     ): String? {
         val user = _currentUser.value ?: return "You must be logged in to add entries."
 
+        val normalizedFuel = FuelTypeCatalog.normalizeFuelType(fuelType)
+        val resolvedUnit = FuelTypeCatalog.unitFor(normalizedFuel, _customFuelTypes.value, fuelUnit)
+
         // Basic validation
-        if (dieselFilled <= 0) return "Diesel quantity must be positive."
+        if (dieselFilled <= 0) return "Fuel quantity must be positive."
         if (amountPaid <= 0) return "Amount paid must be positive."
-        if (dieselRate <= 0) return "Diesel rate must be positive."
+        if (dieselRate <= 0) return "Fuel rate must be positive."
         if (odometerReading <= 0) return "Odometer reading must be positive."
         if (billNumber.isBlank()) return "Bill number is required."
 
@@ -617,7 +709,9 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             remarks = remarks,
             createdBy = user.loginId.ifBlank { AuthUtils.emailToLoginId(user.email) },
             createdByUid = user.id,
-            gpsLocation = gpsLocation
+            gpsLocation = gpsLocation,
+            fuelType = normalizedFuel,
+            fuelUnit = resolvedUnit
         )
 
         val result = repository.insertEntry(entry)
@@ -631,10 +725,10 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
     ): String? {
         val user = _currentUser.value ?: return "You must be logged in."
         if (!AuthUtils.isOwnerRole(user.role)) {
-            return "Operators can only add and view diesel entries. Contact the Owner to request edits."
+            return "Operators can only add and view fuel entries. Contact the Owner to request edits."
         }
 
-        if (updated.dieselFilled <= 0) return "Diesel quantity must be positive."
+        if (updated.dieselFilled <= 0) return "Fuel quantity must be positive."
         if (updated.amountPaid <= 0) return "Amount paid must be positive."
         if (updated.odometerReading <= 0) return "Odometer reading must be positive."
         if (reason.isBlank()) return "Reason for edit is required."
@@ -646,8 +740,14 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             return "Data Integrity Error: Odometer reading cannot be less than previous reading (${previous.odometerReading} KM)."
         }
 
-        val prevSummary = "Odo: ${original.odometerReading} KM, Diesel: ${original.dieselFilled} L, Rate: ${original.dieselRate}, Paid: ₹${original.amountPaid}, Pump: ${original.petrolPumpName}, Bill: ${original.billNumber}"
-        val newSummary = "Odo: ${updated.odometerReading} KM, Diesel: ${updated.dieselFilled} L, Rate: ${updated.dieselRate}, Paid: ₹${updated.amountPaid}, Pump: ${updated.petrolPumpName}, Bill: ${updated.billNumber}"
+        val customTypes = _customFuelTypes.value
+        val origFuel = original.effectiveFuelType
+        val origUnit = original.effectiveUnit(customTypes)
+        val updFuel = updated.effectiveFuelType
+        val updUnit = updated.effectiveUnit(customTypes)
+
+        val prevSummary = "Odo: ${original.odometerReading} KM, $origFuel: ${original.dieselFilled} $origUnit, Rate: ${original.dieselRate}/$origUnit, Paid: ₹${original.amountPaid}, Station: ${original.petrolPumpName}, Bill: ${original.billNumber}"
+        val newSummary = "Odo: ${updated.odometerReading} KM, $updFuel: ${updated.dieselFilled} $updUnit, Rate: ${updated.dieselRate}/$updUnit, Paid: ₹${updated.amountPaid}, Station: ${updated.petrolPumpName}, Bill: ${updated.billNumber}"
 
         val auditLog = AuditLog(
             schoolId = user.schoolId,
@@ -664,19 +764,26 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         val logRes = repository.insertAuditLog(auditLog)
         if (logRes.isFailure) return logRes.exceptionOrNull()?.message
 
-        val updateRes = repository.updateEntry(updated.copy(schoolId = user.schoolId))
+        val normalizedUpdated = updated.copy(
+            schoolId = user.schoolId,
+            fuelType = updFuel,
+            fuelUnit = updUnit
+        )
+        val updateRes = repository.updateEntry(normalizedUpdated)
         return updateRes.exceptionOrNull()?.message
     }
 
     suspend fun deleteDieselEntry(entry: DieselEntry, reason: String): String? {
         val user = _currentUser.value ?: return "You must be logged in."
         if (!AuthUtils.isOwnerRole(user.role)) {
-            return "Only the Owner can delete diesel entries."
+            return "Only the Owner can delete fuel entries."
         }
         if (reason.isBlank()) return "Reason for deletion is required."
 
+        val entryFuel = entry.effectiveFuelType
+        val entryUnit = entry.effectiveUnit(_customFuelTypes.value)
         val updated = entry.copy(isSoftDeleted = true, schoolId = user.schoolId)
-        val prevSummary = "ACTIVE - Bill: ${entry.billNumber}, Bus: ${entry.busNumber}, Odo: ${entry.odometerReading} KM, Diesel: ${entry.dieselFilled} L"
+        val prevSummary = "ACTIVE - Bill: ${entry.billNumber}, Bus: ${entry.busNumber}, Odo: ${entry.odometerReading} KM, $entryFuel: ${entry.dieselFilled} $entryUnit"
         val newSummary = "SOFT DELETED"
 
         val auditLog = AuditLog(
@@ -715,26 +822,65 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         }
     }
 
-    // Batch calculations for lists
-    fun getCalculationsList(allEntriesList: List<DieselEntry>): Map<String, EntryCalculations> {
+    // Batch calculations for lists (preserves each entry's fuelType & unit)
+    fun getCalculationsList(
+        allEntriesList: List<DieselEntry>,
+        customTypes: List<CustomFuelType> = _customFuelTypes.value
+    ): Map<String, EntryCalculations> {
         val result = mutableMapOf<String, EntryCalculations>()
         val busGroups = allEntriesList.sortedBy { it.odometerReading }.groupBy { it.busNumber }
 
         for ((_, busEntries) in busGroups) {
             for (i in busEntries.indices) {
                 val current = busEntries[i]
+                val fuelType = current.effectiveFuelType
+                val unit = current.effectiveUnit(customTypes)
                 if (i > 0) {
                     val prev = busEntries[i - 1]
                     val distance = current.odometerReading - prev.odometerReading
                     val mileage = if (current.dieselFilled > 0) distance / current.dieselFilled else 0.0
                     val costPerKm = if (distance > 0) current.amountPaid / distance else 0.0
-                    result[current.id] = EntryCalculations(distance, mileage, costPerKm, true)
+                    result[current.id] = EntryCalculations(distance, mileage, costPerKm, true, fuelType, unit)
                 } else {
-                    result[current.id] = EntryCalculations(0.0, 0.0, 0.0, false)
+                    result[current.id] = EntryCalculations(0.0, 0.0, 0.0, false, fuelType, unit)
                 }
             }
         }
         return result
+    }
+
+    /**
+     * Builds per-fuel-type summary rows so incompatible units (L, kg, kWh, units)
+     * are never summed together.
+     */
+    fun getFuelBreakdown(
+        entriesList: List<DieselEntry>,
+        calculationsMap: Map<String, EntryCalculations>,
+        customTypes: List<CustomFuelType> = _customFuelTypes.value
+    ): List<FuelTypeSummary> {
+        return entriesList
+            .groupBy { it.effectiveFuelType }
+            .entries
+            .sortedBy { it.key.lowercase() }
+            .map { (fuelType, groupEntries) ->
+                val unit = groupEntries.first().effectiveUnit(customTypes)
+                val totalQty = groupEntries.sumOf { it.dieselFilled }
+                val totalCost = groupEntries.sumOf { it.amountPaid }
+                val avgRate = if (totalQty > 0) totalCost / totalQty else 0.0
+                val calcs = groupEntries.mapNotNull { calculationsMap[it.id] }.filter { it.hasPrevious }
+                val totalDistance = calcs.sumOf { it.distanceTravelled }
+                val avgEfficiency = if (calcs.isNotEmpty()) calcs.map { it.mileage }.average() else 0.0
+                FuelTypeSummary(
+                    fuelType = fuelType,
+                    unit = unit,
+                    totalQuantity = totalQty,
+                    totalCost = totalCost,
+                    avgRate = avgRate,
+                    totalDistance = totalDistance,
+                    avgEfficiency = avgEfficiency,
+                    refillCount = groupEntries.size
+                )
+            }
     }
 
     // --- Alerts & System Anomaly Generation ---
@@ -752,7 +898,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             alerts.add(
                 SystemNotification(
                     title = "Missing Daily Entries",
-                    message = "No diesel entries have been submitted today ($todayStr) yet.",
+                    message = "No fuel entries have been submitted today ($todayStr) yet.",
                     date = todayStr,
                     type = "info"
                 )
@@ -765,7 +911,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             val isDeletion = log.newValues == "SOFT DELETED"
             alerts.add(
                 SystemNotification(
-                    title = if (isDeletion) "Entry Deleted (Soft)" else "Diesel Entry Modified",
+                    title = if (isDeletion) "Entry Deleted (Soft)" else "Fuel Entry Modified",
                     message = "${log.editedBy} changed entry #${log.entryId.take(8)}. Reason: ${log.reason}",
                     date = logDate,
                     type = if (isDeletion) "error" else "warning"
@@ -781,12 +927,13 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             busDateCount[key] = (busDateCount[key] ?: 0) + 1
 
             val calcs = calculationsMap[entry.id]
-            if (calcs != null && calcs.hasPrevious) {
+            if (calcs != null && calcs.hasPrevious && FuelTypeCatalog.isLiquidFuel(calcs.unit)) {
+                val effLabel = FuelTypeCatalog.efficiencyLabel(calcs.unit)
                 if (calcs.mileage < 4.0) {
                     alerts.add(
                         SystemNotification(
                             title = "Low Mileage Warning",
-                            message = "${entry.busNumber} fuel efficiency dropped to ${String.format(Locale.US, "%.2f", calcs.mileage)} KM/L on ${entry.entryDate}.",
+                            message = "${entry.busNumber} (${calcs.fuelType}) efficiency dropped to ${String.format(Locale.US, "%.2f", calcs.mileage)} $effLabel on ${entry.entryDate}.",
                             date = entry.entryDate,
                             type = "warning"
                         )
@@ -796,7 +943,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
                     alerts.add(
                         SystemNotification(
                             title = "Unusual Fuel Efficiency",
-                            message = "${entry.busNumber} has unusually high mileage of ${String.format(Locale.US, "%.2f", calcs.mileage)} KM/L on ${entry.entryDate}.",
+                            message = "${entry.busNumber} (${calcs.fuelType}) has unusually high efficiency of ${String.format(Locale.US, "%.2f", calcs.mileage)} $effLabel on ${entry.entryDate}.",
                             date = entry.entryDate,
                             type = "info"
                         )
@@ -831,7 +978,20 @@ data class EntryCalculations(
     val distanceTravelled: Double,
     val mileage: Double,
     val costPerKm: Double,
-    val hasPrevious: Boolean
+    val hasPrevious: Boolean,
+    val fuelType: String = FuelTypeCatalog.DEFAULT_FUEL_TYPE,
+    val unit: String = FuelTypeCatalog.UNIT_LITRES
+)
+
+data class FuelTypeSummary(
+    val fuelType: String,
+    val unit: String,
+    val totalQuantity: Double,
+    val totalCost: Double,
+    val avgRate: Double,
+    val totalDistance: Double,
+    val avgEfficiency: Double,
+    val refillCount: Int
 )
 
 @Suppress("UNCHECKED_CAST")

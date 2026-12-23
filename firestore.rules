@@ -176,6 +176,31 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    // 6. Custom fuel types managed by the Owner (synced across devices for dropdowns)
+    match /fuel_types/{fuelTypeId} {
+      allow read: if hasActiveDataAccess() && isSameSchool(resource.data.schoolId);
+
+      allow create: if isOwner(request.resource.data.schoolId)
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 40
+        && request.resource.data.unit is string
+        && request.resource.data.unit.size() > 0
+        && request.resource.data.unit.size() <= 16
+        && request.resource.data.createdByUid == request.auth.uid;
+
+      allow update: if isOwner(resource.data.schoolId)
+        && request.resource.data.schoolId == resource.data.schoolId
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 40
+        && request.resource.data.unit is string
+        && request.resource.data.unit.size() > 0
+        && request.resource.data.unit.size() <= 16;
+
+      allow delete: if isOwner(resource.data.schoolId);
+    }
+
     // Default deny everything else
     match /{document=**} {
       allow read, write: if false;
