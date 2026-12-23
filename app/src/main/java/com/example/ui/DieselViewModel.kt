@@ -25,10 +25,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         get() = repository.isFirebaseConfigured
 
     // Setup State
-    private val _setupStatus = MutableStateFlow<SetupStatus>(
-        if (repository.isFirebaseConfigured) SetupStatus.Checking
-        else SetupStatus.Error(AppRepository.NOT_CONFIGURED_MESSAGE)
-    )
+    private val _setupStatus = MutableStateFlow<SetupStatus>(SetupStatus.Checking)
     val setupStatus: StateFlow<SetupStatus> = _setupStatus.asStateFlow()
 
     // Authentication State
@@ -79,9 +76,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             }
         }
 
-        if (repository.isFirebaseConfigured) {
-            initializeSessionAndSetup()
-        }
+        initializeSessionAndSetup()
     }
 
     private fun initializeSessionAndSetup() {
@@ -109,10 +104,6 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
     }
 
     fun refreshSetupStatus() {
-        if (!repository.isFirebaseConfigured) {
-            _setupStatus.value = SetupStatus.Error(AppRepository.NOT_CONFIGURED_MESSAGE)
-            return
-        }
         viewModelScope.launch {
             _setupStatus.value = SetupStatus.Checking
             _setupStatus.value = repository.checkOwnerSetupStatus()

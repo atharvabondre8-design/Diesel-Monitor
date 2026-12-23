@@ -2,9 +2,13 @@ package com.example.data
 
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.DocumentSnapshot
@@ -23,32 +27,105 @@ class AppRepository(context: Context) {
 
     private val appContext: Context = context.applicationContext
 
-    private val firebaseApp: FirebaseApp? by lazy {
-        try {
-            FirebaseApp.getApps(appContext).firstOrNull()
-                ?: FirebaseApp.initializeApp(appContext)
-        } catch (_: Exception) {
-            null
+    @Volatile
+    private var cachedDefaultApp: FirebaseApp? = null
+
+    @Volatile
+    private var lastInitError: String? = null
+
+    private val initLock = Any()
+
+    /**
+     * Resolves the [DEFAULT] FirebaseApp explicitly without ever picking up a secondary app
+     * and without permanently caching null if a transient failure occurs.
+     */
+    private fun resolveDefaultFirebaseApp(): FirebaseApp? {
+        cachedDefaultApp?.let { return it }
+        synchronized(initLock) {
+            cachedDefaultApp?.let { return it }
+
+            // 1. Prefer the standard [DEFAULT] app initialized by FirebaseInitProvider
+            try {
+                val existing = FirebaseApp.getInstance(FirebaseApp.DEFAULT_APP_NAME)
+                lastInitError = null
+                cachedDefaultApp = existing
+                return existing
+            } catch (_: IllegalStateException) {
+                // Default app not initialized yet; fall through to explicit init
+            } catch (e: Exception) {
+                val msg = "FirebaseApp.getInstance failed [${e::class.java.simpleName}]: ${e.localizedMessage ?: e.message ?: "unknown error"}"
+                Log.e(TAG, msg, e)
+                lastInitError = msg
+                return null
+            }
+
+            // 2. Fallback: explicitly initialize the [DEFAULT] FirebaseApp from resources
+            return try {
+                val initialized = FirebaseApp.initializeApp(appContext)
+                if (initialized != null && initialized.name == FirebaseApp.DEFAULT_APP_NAME) {
+                    lastInitError = null
+                    cachedDefaultApp = initialized
+                    initialized
+                } else {
+                    val options = FirebaseOptions.fromResource(appContext)
+                    if (options == null) {
+                        val missing = listOf("google_app_id", "google_api_key", "project_id").filter { key ->
+                            val resId = appContext.resources.getIdentifier(key, "string", appContext.packageName)
+                            resId == 0 || appContext.resources.getString(resId).isBlank()
+                        }
+                        val msg = if (missing.isNotEmpty()) {
+                            "Firebase init failed [MISSING_RESOURCES]: Missing ${missing.joinToString(", ")} in APK resources for package '${appContext.packageName}'. Check that app/google-services.json matches applicationId and rebuild."
+                        } else {
+                            "Firebase init failed [OPTIONS_NULL]: FirebaseOptions.fromResource() returned null for package '${appContext.packageName}'."
+                        }
+                        Log.e(TAG, msg)
+                        lastInitError = msg
+                        null
+                    } else {
+                        val defaultApp = FirebaseApp.initializeApp(appContext, options, FirebaseApp.DEFAULT_APP_NAME)
+                        lastInitError = null
+                        cachedDefaultApp = defaultApp
+                        defaultApp
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = "FirebaseApp.initializeApp failed [${e::class.java.simpleName}]: ${e.localizedMessage ?: e.message ?: "unknown error"}"
+                Log.e(TAG, msg, e)
+                lastInitError = msg
+                null
+            }
         }
     }
 
+    fun getInitErrorMessage(): String {
+        resolveDefaultFirebaseApp()
+        return lastInitError ?: "Firebase init failed [UNKNOWN]: Default FirebaseApp is unavailable."
+    }
+
     val isFirebaseConfigured: Boolean
-        get() = firebaseApp != null
+        get() = resolveDefaultFirebaseApp() != null
 
     private val auth: FirebaseAuth?
-        get() = firebaseApp?.let { FirebaseAuth.getInstance(it) }
+        get() = resolveDefaultFirebaseApp()?.let { FirebaseAuth.getInstance(it) }
 
     private val firestore: FirebaseFirestore?
-        get() = firebaseApp?.let { FirebaseFirestore.getInstance(it) }
+        get() = resolveDefaultFirebaseApp()?.let { FirebaseFirestore.getInstance(it) }
 
+    /**
+     * Secondary FirebaseApp used strictly for creating/resetting Operator Auth accounts
+     * so the Owner stays signed in on the [DEFAULT] FirebaseApp.
+     */
+    @Synchronized
     private fun getOrCreateSecondaryAuth(): FirebaseAuth {
-        val primary = firebaseApp
-            ?: throw IllegalStateException("Firebase is not configured. Please add google-services.json.")
-        val secondaryName = "operator_provisioning_app"
+        val primary = resolveDefaultFirebaseApp()
+            ?: throw IllegalStateException(getInitErrorMessage())
+        check(primary.name == FirebaseApp.DEFAULT_APP_NAME) {
+            "Expected default FirebaseApp '${FirebaseApp.DEFAULT_APP_NAME}' but got '${primary.name}'."
+        }
         val secondaryApp = try {
-            FirebaseApp.getInstance(secondaryName)
+            FirebaseApp.getInstance(SECONDARY_APP_NAME)
         } catch (_: IllegalStateException) {
-            FirebaseApp.initializeApp(appContext, primary.options, secondaryName)
+            FirebaseApp.initializeApp(appContext, primary.options, SECONDARY_APP_NAME)
         }
         return FirebaseAuth.getInstance(secondaryApp)
     }
@@ -59,7 +136,7 @@ class AppRepository(context: Context) {
 
     // --- Setup Check ---
     suspend fun checkOwnerSetupStatus(): SetupStatus {
-        val db = firestore ?: return SetupStatus.Error(NOT_CONFIGURED_MESSAGE)
+        val db = firestore ?: return SetupStatus.Error(getInitErrorMessage())
         if (!AuthUtils.isOnline(appContext)) {
             return SetupStatus.Error("No internet connection. Connect to the internet to verify account setup.")
         }
@@ -82,8 +159,8 @@ class AppRepository(context: Context) {
 
     // --- Authentication ---
     suspend fun signIn(loginIdOrEmailInput: String, password: String): Result<User> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
 
         if (!AuthUtils.isOnline(appContext)) {
             return Result.failure(Exception("No internet connection. Please check your network and try again."))
@@ -202,8 +279,8 @@ class AppRepository(context: Context) {
         recoveryEmailInput: String,
         password: String
     ): Result<User> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
 
         if (!AuthUtils.isOnline(appContext)) {
             return Result.failure(Exception("No internet connection. Please check your network and try again."))
@@ -313,8 +390,8 @@ class AppRepository(context: Context) {
         newEmailInput: String,
         currentPassword: String
     ): Result<String> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         val authUser = firebaseAuth.currentUser
             ?: return Result.failure(Exception("You must be signed in as Owner."))
 
@@ -383,7 +460,7 @@ class AppRepository(context: Context) {
     }
 
     suspend fun resendOwnerVerificationEmail(): Result<String> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         val authUser = firebaseAuth.currentUser
             ?: return Result.failure(Exception("You must be signed in."))
         if (!AuthUtils.isOnline(appContext)) {
@@ -404,8 +481,8 @@ class AppRepository(context: Context) {
     }
 
     suspend fun refreshOwnerEmailVerification(): Result<User> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         val authUser = firebaseAuth.currentUser
             ?: return Result.failure(Exception("You must be signed in."))
 
@@ -433,9 +510,9 @@ class AppRepository(context: Context) {
      * whether an account exists or what email is registered.
      */
     suspend fun sendPasswordReset(loginIdOrEmailInput: String): Result<Unit> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         if (!AuthUtils.isOnline(appContext)) {
-            return Result.failure(Exception("No internet connection. Please check your network and try again."))
+            return Result.failure(Exception("Network error: No internet connection [NETWORK_ERROR]. Please check your network and try again."))
         }
 
         val email = AuthUtils.loginIdToEmail(loginIdOrEmailInput)
@@ -447,17 +524,19 @@ class AppRepository(context: Context) {
         } catch (_: FirebaseAuthInvalidUserException) {
             // Keep response neutral so account existence is never leaked
             Result.success(Unit)
-        } catch (e: Exception) {
-            val mapped = AuthUtils.mapAuthError(e)
-            if (mapped.contains("no internet", ignoreCase = true) ||
-                mapped.contains("too many attempts", ignoreCase = true) ||
-                mapped.contains("invalid email", ignoreCase = true)
-            ) {
-                Result.failure(Exception(mapped))
-            } else {
+        } catch (e: FirebaseNetworkException) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        } catch (e: FirebaseAuthException) {
+            when (e.errorCode) {
+                "ERROR_TOO_MANY_REQUESTS",
+                "ERROR_OPERATION_NOT_ALLOWED",
+                "ERROR_INVALID_EMAIL",
+                "ERROR_NETWORK_REQUEST_FAILED" -> Result.failure(Exception(AuthUtils.mapAuthError(e)))
                 // Keep response neutral for non-existence / credential lookup errors
-                Result.success(Unit)
+                else -> Result.success(Unit)
             }
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
         }
     }
 
@@ -477,8 +556,8 @@ class AppRepository(context: Context) {
         isActive: Boolean = true,
         mustChangePassword: Boolean = false
     ): Result<User> {
-        val primaryAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val primaryAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
 
         if (primaryAuth.currentUser == null) {
             return Result.failure(Exception("You must be signed in as Owner to create an Operator."))
@@ -572,8 +651,8 @@ class AppRepository(context: Context) {
         oldOperator: User,
         newLoginIdInput: String
     ): Result<OperatorResetResult> {
-        val primaryAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val primaryAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
 
         if (primaryAuth.currentUser == null) {
             return Result.failure(Exception("You must be signed in as Owner."))
@@ -703,8 +782,8 @@ class AppRepository(context: Context) {
         currentTempPassword: String,
         newPassword: String
     ): Result<User> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         val authUser = firebaseAuth.currentUser
             ?: return Result.failure(Exception("You must be signed in to update your password."))
 
@@ -871,7 +950,7 @@ class AppRepository(context: Context) {
 
     // --- User Mutations ---
     suspend fun updateUser(user: User): Result<Unit> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         if (user.id.isBlank()) return Result.failure(IllegalArgumentException("User ID is missing."))
         return try {
             val updates = hashMapOf<String, Any>(
@@ -895,7 +974,7 @@ class AppRepository(context: Context) {
     }
 
     suspend fun deleteUserProfile(user: User): Result<Unit> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         if (user.id.isBlank()) return Result.failure(IllegalArgumentException("User ID is missing."))
         if (AuthUtils.isOwnerRole(user.role)) {
             return Result.failure(IllegalStateException("The Owner account cannot be deleted."))
@@ -912,7 +991,7 @@ class AppRepository(context: Context) {
 
     // --- Bus Mutations ---
     suspend fun insertBus(bus: Bus, schoolId: String): Result<String> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         return try {
             val docRef = db.collection(COLLECTION_BUSES).document()
             val payload = bus.copy(id = docRef.id, schoolId = schoolId).toMap()
@@ -926,7 +1005,7 @@ class AppRepository(context: Context) {
     }
 
     suspend fun updateBus(bus: Bus): Result<Unit> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         if (bus.id.isBlank()) return Result.failure(IllegalArgumentException("Bus ID is missing."))
         return try {
             db.collection(COLLECTION_BUSES).document(bus.id).set(bus.toMap()).awaitResult()
@@ -939,7 +1018,7 @@ class AppRepository(context: Context) {
     }
 
     suspend fun deleteBus(bus: Bus): Result<Unit> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         if (bus.id.isBlank()) return Result.failure(IllegalArgumentException("Bus ID is missing."))
         return try {
             db.collection(COLLECTION_BUSES).document(bus.id).delete().awaitResult()
@@ -953,7 +1032,7 @@ class AppRepository(context: Context) {
 
     // --- Diesel Entry Mutations ---
     suspend fun insertEntry(entry: DieselEntry): Result<String> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         return try {
             val docRef = db.collection(COLLECTION_ENTRIES).document()
             val payload = entry.copy(id = docRef.id).toMap()
@@ -967,7 +1046,7 @@ class AppRepository(context: Context) {
     }
 
     suspend fun updateEntry(entry: DieselEntry): Result<Unit> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         if (entry.id.isBlank()) return Result.failure(IllegalArgumentException("Entry ID is missing."))
         return try {
             db.collection(COLLECTION_ENTRIES).document(entry.id).set(entry.toMap()).awaitResult()
@@ -981,7 +1060,7 @@ class AppRepository(context: Context) {
 
     // --- Audit Log Mutations ---
     suspend fun insertAuditLog(log: AuditLog): Result<String> {
-        val db = firestore ?: return Result.failure(IllegalStateException(NOT_CONFIGURED_MESSAGE))
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         return try {
             val docRef = db.collection(COLLECTION_AUDIT_LOGS).document()
             val payload = log.copy(id = docRef.id).toMap()
@@ -1117,14 +1196,14 @@ class AppRepository(context: Context) {
     )
 
     companion object {
+        private const val TAG = "AppRepository"
+        private const val SECONDARY_APP_NAME = "operator_provisioning_app"
+
         const val COLLECTION_APP_CONFIG = "app_config"
         const val DOC_SETUP = "setup"
         const val COLLECTION_USERS = "users"
         const val COLLECTION_BUSES = "buses"
         const val COLLECTION_ENTRIES = "diesel_entries"
         const val COLLECTION_AUDIT_LOGS = "audit_logs"
-
-        const val NOT_CONFIGURED_MESSAGE =
-            "Firebase is not configured yet. Add google-services.json to app/ and enable Email/Password Auth and Cloud Firestore in Firebase Console."
     }
 }

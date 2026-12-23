@@ -151,70 +151,81 @@ object AuthUtils {
     }
 
     fun mapAuthError(throwable: Throwable): String {
+        val rawDetail = (throwable.localizedMessage ?: throwable.message)?.trim().orEmpty()
+        fun withDetail(label: String, code: String? = null): String {
+            val codeTag = if (!code.isNullOrBlank()) " [$code]" else ""
+            return if (rawDetail.isNotBlank()) "$label$codeTag: $rawDetail" else "$label$codeTag"
+        }
+
         return when (throwable) {
             is FirebaseNetworkException, is UnknownHostException ->
-                "No internet connection. Please check your network and try again."
+                withDetail("Network error (no internet connection)", "NETWORK_ERROR")
             is FirebaseAuthRecentLoginRequiredException ->
-                "For security, please enter your current password or sign in again and retry."
+                withDetail("Recent sign-in required — please re-enter your current password", throwable.errorCode)
             is FirebaseAuthInvalidUserException -> {
                 when (throwable.errorCode) {
-                    "ERROR_USER_DISABLED" -> "This account has been disabled. Please contact the Owner."
-                    else -> "User not found. Please check your Login ID."
+                    "ERROR_USER_DISABLED" ->
+                        withDetail("Account disabled — contact the Owner", throwable.errorCode)
+                    else ->
+                        withDetail("User not found — check your Login ID or email", throwable.errorCode)
                 }
             }
             is FirebaseAuthInvalidCredentialsException -> {
                 when (throwable.errorCode) {
-                    "ERROR_WRONG_PASSWORD" -> "Incorrect password. Please try again."
-                    "ERROR_INVALID_EMAIL" -> "Invalid email or Login ID format."
-                    // Newer Firebase Auth SDKs return ERROR_INVALID_CREDENTIAL for wrong password or unknown user
-                    else -> "Incorrect Login ID/email or password. Please check your credentials and try again."
+                    "ERROR_WRONG_PASSWORD" ->
+                        withDetail("Wrong password", throwable.errorCode)
+                    "ERROR_INVALID_EMAIL" ->
+                        withDetail("Invalid email or Login ID format", throwable.errorCode)
+                    else ->
+                        withDetail("Incorrect Login ID/email or password", throwable.errorCode)
                 }
             }
             is FirebaseAuthWeakPasswordException ->
-                "Password is too weak. Please use at least $MIN_PASSWORD_LENGTH characters."
+                withDetail("Password is too weak (minimum $MIN_PASSWORD_LENGTH characters)", throwable.errorCode)
             is FirebaseAuthUserCollisionException ->
-                "This Login ID or email is already registered. Please choose a different one."
+                withDetail("Login ID or email is already registered", throwable.errorCode)
             is FirebaseAuthException -> {
                 when (throwable.errorCode) {
-                    "ERROR_WRONG_PASSWORD" -> "Incorrect password. Please try again."
-                    "ERROR_USER_NOT_FOUND" -> "User not found. Please check your Login ID."
-                    "ERROR_USER_DISABLED" -> "This account has been disabled. Please contact the Owner."
-                    "ERROR_TOO_MANY_REQUESTS" -> "Too many attempts. Please wait a moment and try again."
+                    "ERROR_WRONG_PASSWORD" -> withDetail("Wrong password", throwable.errorCode)
+                    "ERROR_USER_NOT_FOUND" -> withDetail("User not found", throwable.errorCode)
+                    "ERROR_USER_DISABLED" -> withDetail("Account disabled", throwable.errorCode)
+                    "ERROR_TOO_MANY_REQUESTS" -> withDetail("Too many attempts — wait a moment and retry", throwable.errorCode)
                     "ERROR_OPERATION_NOT_ALLOWED" ->
-                        "Email/Password sign-in is not enabled in Firebase Console."
+                        withDetail("Email/Password sign-in provider is disabled in Firebase Console", throwable.errorCode)
                     "ERROR_REQUIRES_RECENT_LOGIN" ->
-                        "For security, please re-enter your current password or sign in again and retry."
+                        withDetail("Recent sign-in required — re-enter your current password", throwable.errorCode)
                     "ERROR_EMAIL_ALREADY_IN_USE", "ERROR_CREDENTIAL_ALREADY_IN_USE" ->
-                        "This email address is already linked to another account."
+                        withDetail("Email address is already linked to another account", throwable.errorCode)
                     "ERROR_NETWORK_REQUEST_FAILED" ->
-                        "No internet connection. Please check your network and try again."
+                        withDetail("Network error (no internet connection)", throwable.errorCode)
                     "ERROR_INVALID_CREDENTIAL" ->
-                        "Incorrect Login ID/email or password. Please check your credentials and try again."
+                        withDetail("Incorrect Login ID/email or password", throwable.errorCode)
                     "ERROR_INVALID_EMAIL" ->
-                        "Invalid email address format. Please check and try again."
-                    else -> throwable.localizedMessage ?: "Authentication failed. Please try again."
+                        withDetail("Invalid email address format", throwable.errorCode)
+                    else -> withDetail("Firebase Auth error", throwable.errorCode)
                 }
             }
             is FirebaseFirestoreException -> {
                 when (throwable.code) {
                     FirebaseFirestoreException.Code.PERMISSION_DENIED ->
-                        "Access denied by database rules. Ensure your account is active and Firestore rules are published."
+                        withDetail("Permission denied by Firestore rules", throwable.code.name)
                     FirebaseFirestoreException.Code.UNAVAILABLE ->
-                        "No internet connection or Firebase service is temporarily unavailable."
+                        withDetail("Network error or Firestore temporarily unavailable", throwable.code.name)
                     FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
-                        "Request timed out. Please check your internet connection and try again."
-                    else -> throwable.localizedMessage ?: "Cloud database error. Please try again."
+                        withDetail("Request timed out", throwable.code.name)
+                    else -> withDetail("Firestore error", throwable.code.name)
                 }
             }
             else -> {
-                val msg = throwable.message ?: ""
                 when {
-                    msg.contains("network", ignoreCase = true) ||
-                        msg.contains("offline", ignoreCase = true) ||
-                        msg.contains("unable to resolve host", ignoreCase = true) ->
-                        "No internet connection. Please check your network and try again."
-                    msg.isNotBlank() -> msg
-                    else -> "Something went wrong. Please try again."
+                    rawDetail.contains("network", ignoreCase = true) ||
+                        rawDetail.contains("offline", ignoreCase = true) ||
+                        rawDetail.contains("unable to resolve host", ignoreCase = true) ->
+                        withDetail("Network error", "NETWORK_ERROR")
+                    rawDetail.isNotBlank() ->
+                        "${throwable::class.java.simpleName}: $rawDetail"
+                    else ->
+                        "${throwable::class.java.simpleName}: Unknown error"
                 }
             }
         }
