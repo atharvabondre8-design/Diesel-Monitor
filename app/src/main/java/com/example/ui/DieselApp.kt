@@ -77,15 +77,13 @@ fun DieselApp(viewModel: DieselViewModel) {
     val syncError by viewModel.syncError.collectAsState()
     val users by viewModel.users.collectAsState()
 
-    // Screen transition routing based on Firebase Auth & Setup status
+    // Screen transition routing based on Firebase Auth & Company status
     LaunchedEffect(currentUser, users, isUsersLoaded, setupStatus, userChoseLogin) {
         if (currentUser == null) {
-            if (setupStatus is SetupStatus.SetupRequired && !userChoseLogin) {
-                currentScreen = Screen.RegisterOwner
-            } else {
-                if (currentScreen != Screen.RegisterOwner) {
-                    currentScreen = Screen.Login
-                }
+            // Stay on LoginScreen by default so both existing default-company users
+            // and new companies can choose Sign In or Register New Company.
+            if (currentScreen != Screen.RegisterOwner) {
+                currentScreen = Screen.Login
             }
         } else {
             userChoseLogin = false
@@ -94,6 +92,7 @@ fun DieselApp(viewModel: DieselViewModel) {
                     val hasActiveOperator = users.any {
                         !AuthUtils.isOwnerRole(it.role) &&
                             it.schoolId == currentUser?.schoolId &&
+                            it.effectiveCompanyCode == currentUser?.effectiveCompanyCode &&
                             it.isActive
                     }
                     if (!hasActiveOperator) {
@@ -151,7 +150,15 @@ fun DieselApp(viewModel: DieselViewModel) {
                     setupStatus = setupStatus,
                     onRetrySetup = { viewModel.refreshSetupStatus() },
                     onForgotPasswordSubmit = { input, onNeutralSent, onError ->
-                        viewModel.sendPasswordReset(input, onNeutralSent, onError)
+                        viewModel.sendPasswordReset(input, "", onNeutralSent, onError)
+                    },
+                    onLoginWithCompanyClick = { loginId, password, companyCode ->
+                        viewModel.login(loginId, password, companyCode) {
+                            Toast.makeText(context, "Login Successful!", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onForgotPasswordWithCompanySubmit = { input, companyCode, onNeutralSent, onError ->
+                        viewModel.sendPasswordReset(input, companyCode, onNeutralSent, onError)
                     }
                 )
                 is Screen.RegisterOwner -> FirstTimeOwnerSetupScreen(
@@ -164,7 +171,7 @@ fun DieselApp(viewModel: DieselViewModel) {
                     onSetupSuccess = {
                         Toast.makeText(
                             context,
-                            "Owner account created! Check your email to verify it.",
+                            "Company registered! Pending activation by the platform admin.",
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -256,8 +263,11 @@ fun LoginScreen(
     isLoading: Boolean = false,
     setupStatus: SetupStatus = SetupStatus.SetupRequired,
     onRetrySetup: () -> Unit = {},
-    onForgotPasswordSubmit: (String, () -> Unit, (String) -> Unit) -> Unit = { _, onSent, _ -> onSent() }
+    onForgotPasswordSubmit: (String, () -> Unit, (String) -> Unit) -> Unit = { _, onSent, _ -> onSent() },
+    onLoginWithCompanyClick: ((loginId: String, password: String, companyCode: String) -> Unit)? = null,
+    onForgotPasswordWithCompanySubmit: ((loginId: String, companyCode: String, () -> Unit, (String) -> Unit) -> Unit)? = null
 ) {
+    var companyCode by remember { mutableStateOf("") }
     var loginId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var showForgotPasswordDialog by remember { mutableStateOf(false) }
@@ -290,7 +300,7 @@ fun LoginScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = "Fuel Monitor",
+            text = "Fuel Audit Sentinel",
             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
             color = MaterialTheme.colorScheme.onBackground
         )
@@ -351,6 +361,23 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 OutlinedTextField(
+                    value = companyCode,
+                    onValueChange = { companyCode = it.lowercase(); onClearError() },
+                    label = { Text("Company Code (leave blank for default)") },
+                    leadingIcon = { Icon(Icons.Filled.Business, contentDescription = null) },
+                    supportingText = {
+                        Text("Existing default-company users leave this blank.")
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("company_code_input"),
+                    singleLine = true,
+                    enabled = !isLoading
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedTextField(
                     value = loginId,
                     onValueChange = { loginId = it; onClearError() },
                     label = { Text("Login ID or Owner Email") },
@@ -359,7 +386,7 @@ fun LoginScreen(
                         if (loginId.contains("@")) {
                             Text("Signing in with email address")
                         } else if (loginId.isNotBlank()) {
-                            Text("Signs in as ${AuthUtils.loginIdToEmail(loginId)}")
+                            Text("Signs in as ${AuthUtils.loginIdToEmail(loginId, companyCode)}")
                         } else {
                             Text("Operators use Login ID; verified Owners use their email.")
                         }
@@ -400,7 +427,13 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.height(24.dp))
 
                 Button(
-                    onClick = { onLoginClick(loginId, password) },
+                    onClick = {
+                        if (onLoginWithCompanyClick != null) {
+                            onLoginWithCompanyClick(loginId, password, companyCode.trim())
+                        } else {
+                            onLoginClick(loginId, password)
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp)
@@ -425,22 +458,20 @@ fun LoginScreen(
                     }
                 }
 
-                if (setupStatus !is SetupStatus.Ready) {
-                    Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                    OutlinedButton(
-                        onClick = onRegisterOwnerClick,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("register_owner_button"),
-                        shape = RoundedCornerShape(12.dp),
-                        enabled = !isLoading
-                    ) {
-                        Icon(imageVector = Icons.Filled.PersonAdd, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("First-Time Owner Setup")
-                    }
+                OutlinedButton(
+                    onClick = onRegisterOwnerClick,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("register_owner_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    enabled = !isLoading
+                ) {
+                    Icon(imageVector = Icons.Filled.Business, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Register New Company")
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -468,7 +499,9 @@ fun LoginScreen(
             initialInput = loginId,
             isLoading = isLoading,
             onDismiss = { showForgotPasswordDialog = false },
-            onSubmit = onForgotPasswordSubmit
+            onSubmit = onForgotPasswordSubmit,
+            initialCompanyCode = companyCode,
+            onSubmitWithCompany = onForgotPasswordWithCompanySubmit
         )
     }
 }
@@ -480,12 +513,20 @@ fun AdminDashboardScreen(
     onNavigate: (Screen) -> Unit,
     onLogout: () -> Unit
 ) {
+    val currentUser by viewModel.currentUser.collectAsState()
+    val currentCompany by viewModel.currentCompany.collectAsState()
     val entriesList by viewModel.entries.collectAsState()
     val busesList by viewModel.buses.collectAsState()
     val customFuelTypes by viewModel.customFuelTypes.collectAsState()
     val notificationsList by viewModel.notifications.collectAsState()
     val calculationsMap = remember(entriesList, customFuelTypes) {
         viewModel.getCalculationsList(entriesList, customFuelTypes)
+    }
+    val companySubtitle = remember(currentCompany, currentUser) {
+        val code = currentUser?.effectiveCompanyCode ?: CompanyDefaults.DEFAULT_COMPANY_CODE
+        val name = currentCompany?.name?.takeIf { it.isNotBlank() }
+            ?: if (code == CompanyDefaults.DEFAULT_COMPANY_CODE) CompanyDefaults.DEFAULT_COMPANY_NAME else code
+        "$name ($code)"
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -495,8 +536,8 @@ fun AdminDashboardScreen(
             LargeTopAppBar(
                 title = {
                     Column {
-                        Text("Fuel Monitor Dashboard", fontWeight = FontWeight.Bold)
-                        Text("Remote Fuel Audit Console", style = MaterialTheme.typography.bodySmall)
+                        Text("Fuel Audit Sentinel Dashboard", fontWeight = FontWeight.Bold)
+                        Text(companySubtitle, style = MaterialTheme.typography.bodySmall)
                     }
                 },
                 actions = {
@@ -1370,6 +1411,12 @@ fun OperatorDashboardScreen(
                         "Operator Logged In",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Company Code: ${currentUser?.effectiveCompanyCode ?: CompanyDefaults.DEFAULT_COMPANY_CODE}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
                         "Authorized to add and view daily fuel entries. Contact the Owner for edits or account changes.",
@@ -2787,6 +2834,7 @@ fun AddEditBusScreen(
                         val bus = Bus(
                             id = busToEdit?.id ?: "",
                             schoolId = busToEdit?.schoolId ?: viewModel.currentUser.value?.schoolId.orEmpty(),
+                            companyCode = busToEdit?.companyCode ?: viewModel.currentUser.value?.effectiveCompanyCode,
                             busNumber = busNumber,
                             registrationNumber = regNumber,
                             route = route,
@@ -2827,7 +2875,10 @@ fun UsersMasterListScreen(
     val rawUsers by viewModel.users.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
     val users = remember(rawUsers, currentUser) {
-        rawUsers.filter { it.schoolId == currentUser?.schoolId }
+        rawUsers.filter {
+            it.schoolId == currentUser?.schoolId &&
+                it.effectiveCompanyCode == currentUser?.effectiveCompanyCode
+        }
     }
     val isLoading by viewModel.isLoading.collectAsState()
     var userPendingDelete by remember { mutableStateOf<User?>(null) }
@@ -2975,6 +3026,7 @@ fun UsersMasterListScreen(
     tempCredentialsResult?.let { result ->
         OneTimeTempCredentialsDialog(
             result = result,
+            companyCode = currentUser?.effectiveCompanyCode,
             onDone = {
                 // Clear temporary password from memory immediately after dismissal
                 tempCredentialsResult = null
@@ -3024,6 +3076,7 @@ fun AddEditUserScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val currentUser by viewModel.currentUser.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isEditing = userToEdit != null
 
@@ -3101,8 +3154,11 @@ fun AddEditUserScreen(
                             fontWeight = FontWeight.Bold,
                             color = Color(0xFF1B5E20)
                         )
+                        val codeHint = currentUser?.effectiveCompanyCode?.let {
+                            if (it == CompanyDefaults.DEFAULT_COMPANY_CODE) "leave Company Code blank" else "Company Code '$it'"
+                        } ?: "their Company Code"
                         Text(
-                            text = "This Operator can now sign in from any device using their Login ID and password.",
+                            text = "This Operator can now sign in from any device using $codeHint, their Login ID, and password.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Color(0xFF2E7D32),
                             textAlign = TextAlign.Center
@@ -3182,7 +3238,10 @@ fun AddEditUserScreen(
                     enabled = !isLoading && !isEditing,
                     isError = loginIdError != null,
                     supportingText = {
-                        val preview = AuthUtils.loginIdToEmail(loginId.ifBlank { "op1" })
+                        val preview = AuthUtils.loginIdToEmail(
+                            loginId.ifBlank { "op1" },
+                            currentUser?.effectiveCompanyCode
+                        )
                         Text(loginIdError ?: "Firebase Auth ID: $preview")
                     },
                     modifier = Modifier.fillMaxWidth().testTag("add_user_email_input"),
@@ -3658,6 +3717,7 @@ fun OnboardingCreateOperatorScreen(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
+                            Text("Company Code: ${currentUser?.effectiveCompanyCode ?: CompanyDefaults.DEFAULT_COMPANY_CODE}", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
                             Text("School ID: ${currentUser?.schoolId ?: "Pending"}", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
                             Text("Owner ID: ${currentUser?.ownerId ?: "Pending"}", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
                         }
@@ -3725,7 +3785,10 @@ fun OnboardingCreateOperatorScreen(
                         leadingIcon = { Icon(Icons.Filled.Badge, contentDescription = null) },
                         isError = usernameError != null,
                         supportingText = {
-                            val preview = AuthUtils.loginIdToEmail(username.ifBlank { "op1" })
+                            val preview = AuthUtils.loginIdToEmail(
+                                username.ifBlank { "op1" },
+                                currentUser?.effectiveCompanyCode
+                            )
                             Text(usernameError ?: "Firebase Auth ID: $preview")
                         },
                         modifier = Modifier.fillMaxWidth().testTag("onb_operator_username_input"),

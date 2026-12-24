@@ -11,6 +11,25 @@ service cloud.firestore {
       return /databases/$(database)/documents/users/$(uid);
     }
 
+    function companyPath(code) {
+      return /databases/$(database)/documents/companies/$(code);
+    }
+
+    // Legacy documents with no companyCode field belong to the default company ('default').
+    function effectiveCompanyCode(data) {
+      return ('companyCode' in data && data.companyCode is string && data.companyCode.size() > 0)
+        ? data.companyCode
+        : 'default';
+    }
+
+    // Default company remains active unless the platform admin explicitly creates
+    // companies/default with isActive: false. Every other company MUST exist and be active.
+    function isCompanyActive(code) {
+      return code == 'default'
+        ? (!exists(companyPath('default')) || get(companyPath('default')).data.isActive == true)
+        : (exists(companyPath(code)) && get(companyPath(code)).data.isActive == true);
+    }
+
     function hasActiveProfile() {
       return isSignedIn()
         && exists(userPath(request.auth.uid))
@@ -21,23 +40,49 @@ service cloud.firestore {
       return get(userPath(request.auth.uid)).data;
     }
 
-    // Active user who is NOT waiting on a mandatory first-login password change.
-    // Backward-compatible: existing profiles without mustChangePassword remain allowed.
+    function currentCompanyCode() {
+      return effectiveCompanyCode(currentUserData());
+    }
+
+    // Active user inside an ACTIVE company who has completed any forced password change.
     function hasActiveDataAccess() {
       return hasActiveProfile()
+        && isCompanyActive(currentCompanyCode())
         && (!('mustChangePassword' in currentUserData())
           || currentUserData().mustChangePassword != true);
     }
 
-    function isSameSchool(schoolId) {
-      return schoolId is string
-        && schoolId.size() > 0
-        && currentUserData().schoolId == schoolId;
+    function isSameCompany(data) {
+      return effectiveCompanyCode(data) == currentCompanyCode()
+        && data.schoolId is string
+        && data.schoolId.size() > 0
+        && currentUserData().schoolId == data.schoolId;
     }
 
-    function isOwner(schoolId) {
+    function isOwnerOfData(data) {
       return hasActiveProfile()
-        && isSameSchool(schoolId)
+        && isCompanyActive(currentCompanyCode())
+        && isSameCompany(data)
+        && (currentUserData().role == 'Owner' || currentUserData().role == 'Admin');
+    }
+
+    // Strict equality helpers (no missing-field ternary) for `allow list` queries.
+    // Firestore rules are not filters: every list query must include BOTH
+    // whereEqualTo("schoolId", ...) and whereEqualTo("companyCode", ...) so Firestore
+    // can statically prove every returned document is allowed.
+    // Legacy default-company docs without companyCode require a one-time additive step
+    // setting companyCode: "default" (and nothing else) to appear in list results.
+    function isSameCompanyForList(data) {
+      return currentUserData().schoolId is string
+        && currentUserData().schoolId.size() > 0
+        && data.schoolId == currentUserData().schoolId
+        && data.companyCode == currentCompanyCode();
+    }
+
+    function isOwnerOfDataForList(data) {
+      return hasActiveProfile()
+        && isCompanyActive(currentCompanyCode())
+        && isSameCompanyForList(data)
         && (currentUserData().role == 'Owner' || currentUserData().role == 'Admin');
     }
 
@@ -50,70 +95,101 @@ service cloud.firestore {
       ]);
     }
 
-    // 1. First-time Owner setup marker (single document: app_config/setup)
-    // Contains NO emails, names, phone numbers, passwords, or user lists.
+    // 1. Legacy setup marker (read-only). Locked so default company setup can never be re-run
+    //    and so it never blocks new companies from registering in /companies/{companyCode}.
     match /app_config/setup {
       allow get: if true;
+      allow list, create, update, delete: if false;
+    }
+
+    // 2. Companies (document ID = lowercase companyCode).
+    // New companies start with isActive: false (pending). Only platform admin activates/edits/deletes
+    // companies in the Firebase Console.
+    match /companies/{companyCode} {
+      // Signed-in users can check if a code is free (resource == null), read their own company
+      // status (including when pending/inactive so the app shows a clear message), and never list all.
+      allow get: if isSignedIn()
+        && (
+          resource == null
+          || resource.data.ownerUid == request.auth.uid
+          || (exists(userPath(request.auth.uid)) && currentCompanyCode() == companyCode)
+        );
+
       allow list: if false;
 
       allow create: if isSignedIn()
-        && !exists(/databases/$(database)/documents/app_config/setup)
-        && request.resource.data.keys().hasOnly(['ownerExists', 'schoolId', 'ownerUid', 'createdAt'])
-        && request.resource.data.ownerExists == true
+        && companyCode != 'default'
+        && companyCode.matches('^[a-z0-9][a-z0-9._-]{1,23}$')
+        && !companyCode.matches('.*--.*')
+        && !exists(companyPath(companyCode))
+        && request.resource.data.keys().hasOnly([
+          'companyCode', 'name', 'ownerUid', 'schoolId', 'isActive', 'createdAt'
+        ])
+        && request.resource.data.companyCode == companyCode
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 80
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.schoolId is string
         && request.resource.data.schoolId.size() > 0
+        && request.resource.data.isActive == false
         && getAfter(userPath(request.auth.uid)).data.role == 'Owner'
+        && getAfter(userPath(request.auth.uid)).data.companyCode == companyCode
         && getAfter(userPath(request.auth.uid)).data.schoolId == request.resource.data.schoolId;
 
+      // Only the platform admin in Firebase Console can activate/deactivate, update, or delete companies.
       allow update, delete: if false;
     }
 
-    // 2. User profiles (Owner & Operators). Passwords are NEVER stored here.
-    // Unauthenticated users cannot read any user document or list users/emails.
+    // 3. User profiles (Owner & Operators). Passwords are NEVER stored here.
     match /users/{uid} {
-      // Signed-in user can read their own profile (so deactivated accounts get a clear message);
-      // only the school's active Owner can read other profiles or list users.
+      // A user can read their own profile (for clear inactive/pending messages);
+      // only an active Owner of the same active company can read other profiles or list users.
       allow get: if isSignedIn()
-        && (request.auth.uid == uid || isOwner(resource.data.schoolId));
+        && (request.auth.uid == uid || isOwnerOfData(resource.data));
 
-      allow list: if isOwner(resource.data.schoolId);
+      allow list: if isOwnerOfDataForList(resource.data);
 
       allow create: if isSignedIn()
         && hasNoPasswordFields()
         && request.resource.data.schoolId is string
         && request.resource.data.schoolId.size() > 0
         && (
-          // First-time Owner creating their own profile atomically with app_config/setup
+          // (a) Owner profile created ONLY atomically with a brand-new pending company doc
           (
             request.auth.uid == uid
             && request.resource.data.role == 'Owner'
             && request.resource.data.isActive == true
-            && !exists(/databases/$(database)/documents/app_config/setup)
-            && getAfter(/databases/$(database)/documents/app_config/setup).data.ownerExists == true
-            && getAfter(/databases/$(database)/documents/app_config/setup).data.ownerUid == uid
-            && getAfter(/databases/$(database)/documents/app_config/setup).data.schoolId == request.resource.data.schoolId
+            && request.resource.data.companyCode is string
+            && request.resource.data.companyCode != 'default'
+            && !exists(companyPath(request.resource.data.companyCode))
+            && getAfter(companyPath(request.resource.data.companyCode)).data.companyCode == request.resource.data.companyCode
+            && getAfter(companyPath(request.resource.data.companyCode)).data.ownerUid == uid
+            && getAfter(companyPath(request.resource.data.companyCode)).data.schoolId == request.resource.data.schoolId
+            && getAfter(companyPath(request.resource.data.companyCode)).data.isActive == false
           )
-          // Active Owner creating or replacing an Operator profile in the same school
+          // (b) Operator profile created ONLY by an active Owner of the same active company
           || (
-            isOwner(request.resource.data.schoolId)
+            isOwnerOfData(request.resource.data)
             && request.resource.data.role == 'Operator'
             && request.resource.data.isActive is bool
           )
         );
 
       allow update: if hasNoPasswordFields()
+        && request.resource.data.schoolId == resource.data.schoolId
+        && effectiveCompanyCode(request.resource.data) == effectiveCompanyCode(resource.data)
+        && request.resource.data.role == resource.data.role
         && (
-          // Owner updating any profile in the same school (including marking old Operator inactive on reset)
+          // Owner updating profiles in the same active company (cannot deactivate self or alter role/company/schoolId)
           (
-            isOwner(resource.data.schoolId)
-            && request.resource.data.schoolId == resource.data.schoolId
-            && request.resource.data.role == resource.data.role
+            isOwnerOfData(resource.data)
             && (uid != request.auth.uid || request.resource.data.isActive == true)
           )
-          // Active Operator clearing ONLY their own mustChangePassword flag after setting a new Auth password
+          // Active Operator in an active company clearing ONLY mustChangePassword after setting a new Auth password
           || (
             hasActiveProfile()
+            && isCompanyActive(currentCompanyCode())
             && request.auth.uid == uid
             && resource.data.mustChangePassword == true
             && request.resource.data.mustChangePassword == false
@@ -122,33 +198,35 @@ service cloud.firestore {
           )
         );
 
-      // Only the Owner can delete Operator profiles in the same school
-      allow delete: if isOwner(resource.data.schoolId)
+      // Only an active Owner of the same active company can delete Operator profiles
+      allow delete: if isOwnerOfData(resource.data)
         && resource.data.role == 'Operator'
         && uid != request.auth.uid;
     }
 
-    // 3. School buses (read by active school members who completed password setup; managed only by Owner)
+    // 4. School buses (scoped strictly to the user's active company)
     match /buses/{busId} {
-      allow read: if hasActiveDataAccess() && isSameSchool(resource.data.schoolId);
+      allow get: if hasActiveDataAccess() && isSameCompany(resource.data);
+      allow list: if hasActiveDataAccess() && isSameCompanyForList(resource.data);
 
-      allow create: if isOwner(request.resource.data.schoolId)
+      allow create: if isOwnerOfData(request.resource.data)
         && request.resource.data.busNumber is string
         && request.resource.data.busNumber.size() > 0;
 
-      allow update: if isOwner(resource.data.schoolId)
-        && request.resource.data.schoolId == resource.data.schoolId;
+      allow update: if isOwnerOfData(resource.data)
+        && request.resource.data.schoolId == resource.data.schoolId
+        && effectiveCompanyCode(request.resource.data) == effectiveCompanyCode(resource.data);
 
-      allow delete: if isOwner(resource.data.schoolId);
+      allow delete: if isOwnerOfData(resource.data);
     }
 
-    // 4. Daily diesel consumption entries
-    // Past entries remain intact and visible to the Owner even after an Operator is deactivated or reset.
+    // 5. Daily fuel consumption entries (legacy docs without companyCode belong to 'default')
     match /diesel_entries/{entryId} {
-      allow read: if hasActiveDataAccess() && isSameSchool(resource.data.schoolId);
+      allow get: if hasActiveDataAccess() && isSameCompany(resource.data);
+      allow list: if hasActiveDataAccess() && isSameCompanyForList(resource.data);
 
       allow create: if hasActiveDataAccess()
-        && isSameSchool(request.resource.data.schoolId)
+        && isSameCompany(request.resource.data)
         && request.resource.data.createdByUid == request.auth.uid
         && request.resource.data.dieselFilled is number
         && request.resource.data.dieselFilled > 0
@@ -159,28 +237,31 @@ service cloud.firestore {
         && request.resource.data.isSoftDeleted == false
         && request.resource.data.isLocked == false;
 
-      // Only the Owner can edit, lock, soft-delete, or delete entries
-      allow update: if isOwner(resource.data.schoolId)
-        && request.resource.data.schoolId == resource.data.schoolId;
+      // Only an active Owner of the same active company can edit, lock, soft-delete, or delete entries
+      allow update: if isOwnerOfData(resource.data)
+        && request.resource.data.schoolId == resource.data.schoolId
+        && effectiveCompanyCode(request.resource.data) == effectiveCompanyCode(resource.data);
 
-      allow delete: if isOwner(resource.data.schoolId);
+      allow delete: if isOwnerOfData(resource.data);
     }
 
-    // 5. Immutable audit logs for Owner edits, deletions, and Operator access resets
+    // 6. Immutable audit logs (scoped strictly to the Owner's active company)
     match /audit_logs/{logId} {
-      allow read: if isOwner(resource.data.schoolId);
+      allow get: if isOwnerOfData(resource.data);
+      allow list: if isOwnerOfDataForList(resource.data);
 
-      allow create: if isOwner(request.resource.data.schoolId)
+      allow create: if isOwnerOfData(request.resource.data)
         && request.resource.data.editedByUid == request.auth.uid;
 
       allow update, delete: if false;
     }
 
-    // 6. Custom fuel types managed by the Owner (synced across devices for dropdowns)
+    // 7. Custom fuel types managed by each company's Owner
     match /fuel_types/{fuelTypeId} {
-      allow read: if hasActiveDataAccess() && isSameSchool(resource.data.schoolId);
+      allow get: if hasActiveDataAccess() && isSameCompany(resource.data);
+      allow list: if hasActiveDataAccess() && isSameCompanyForList(resource.data);
 
-      allow create: if isOwner(request.resource.data.schoolId)
+      allow create: if isOwnerOfData(request.resource.data)
         && request.resource.data.name is string
         && request.resource.data.name.size() > 0
         && request.resource.data.name.size() <= 40
@@ -189,8 +270,9 @@ service cloud.firestore {
         && request.resource.data.unit.size() <= 16
         && request.resource.data.createdByUid == request.auth.uid;
 
-      allow update: if isOwner(resource.data.schoolId)
+      allow update: if isOwnerOfData(resource.data)
         && request.resource.data.schoolId == resource.data.schoolId
+        && effectiveCompanyCode(request.resource.data) == effectiveCompanyCode(resource.data)
         && request.resource.data.name is string
         && request.resource.data.name.size() > 0
         && request.resource.data.name.size() <= 40
@@ -198,7 +280,7 @@ service cloud.firestore {
         && request.resource.data.unit.size() > 0
         && request.resource.data.unit.size() <= 16;
 
-      allow delete: if isOwner(resource.data.schoolId);
+      allow delete: if isOwnerOfData(resource.data);
     }
 
     // Default deny everything else

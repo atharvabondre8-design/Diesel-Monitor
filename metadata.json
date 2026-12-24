@@ -1,5 +1,5 @@
 {
-  "name": "Fuel Monitor",
+  "name": "Fuel Audit Sentinel",
   "description": "A multi-fuel school bus fuel monitoring and audit system with Cloud Firestore sync, per-fuel reports, custom fuel types, account recovery, and permanent audit trails.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

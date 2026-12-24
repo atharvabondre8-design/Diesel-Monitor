@@ -14,6 +14,7 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
@@ -157,8 +158,68 @@ class AppRepository(context: Context) {
         }
     }
 
+    // --- Company Status Checks ---
+    /**
+     * Checks whether a company is allowed to access data.
+     * - For the legacy default company ('default'), a missing companies/default doc means active.
+     * - For every other company, the doc must exist and have isActive == true.
+     */
+    suspend fun checkCompanyStatus(companyCode: String): Result<Company?> {
+        val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
+        val normalized = AuthUtils.effectiveCompanyCode(companyCode)
+        return try {
+            val snap = db.collection(COLLECTION_COMPANIES).document(normalized).get().awaitResult()
+            if (!snap.exists()) {
+                if (normalized == CompanyDefaults.DEFAULT_COMPANY_CODE) {
+                    Result.success(null)
+                } else {
+                    Result.failure(
+                        Exception("Your company ('$normalized') is pending approval or not active. Please contact the platform administrator.")
+                    )
+                }
+            } else {
+                val company = snap.toCompany()
+                if (!company.isActive) {
+                    Result.failure(
+                        Exception("Your company ('${company.name.ifBlank { normalized }}') is pending approval or has been deactivated. Please contact the platform administrator.")
+                    )
+                } else {
+                    Result.success(company)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+        }
+    }
+
+    fun observeCompany(companyCode: String): Flow<Company?> {
+        val db = firestore ?: return emptyFlow()
+        val normalized = AuthUtils.effectiveCompanyCode(companyCode)
+        return callbackFlow {
+            val registration = db.collection(COLLECTION_COMPANIES).document(normalized)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        close(error)
+                        return@addSnapshotListener
+                    }
+                    if (snapshot != null && snapshot.exists()) {
+                        trySend(snapshot.toCompany())
+                    } else {
+                        trySend(null)
+                    }
+                }
+            awaitClose { registration.remove() }
+        }
+    }
+
     // --- Authentication ---
-    suspend fun signIn(loginIdOrEmailInput: String, password: String): Result<User> {
+    suspend fun signIn(
+        loginIdOrEmailInput: String,
+        password: String,
+        companyCodeInput: String = ""
+    ): Result<User> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
 
@@ -166,7 +227,15 @@ class AppRepository(context: Context) {
             return Result.failure(Exception("No internet connection. Please check your network and try again."))
         }
 
-        val email = AuthUtils.loginIdToEmail(loginIdOrEmailInput)
+        val cleanCompanyInput = AuthUtils.normalizeCompanyCode(companyCodeInput)
+        if (!loginIdOrEmailInput.contains("@") && cleanCompanyInput.isNotEmpty() && cleanCompanyInput != CompanyDefaults.DEFAULT_COMPANY_CODE) {
+            val companyErr = AuthUtils.validateCompanyCode(cleanCompanyInput, required = false, allowDefault = true)
+            if (companyErr != null) {
+                return Result.failure(IllegalArgumentException(companyErr))
+            }
+        }
+
+        val email = AuthUtils.loginIdToEmail(loginIdOrEmailInput, cleanCompanyInput)
         return try {
             val authResult = firebaseAuth.signInWithEmailAndPassword(email, password).awaitResult()
             val authUser = authResult.user
@@ -182,6 +251,12 @@ class AppRepository(context: Context) {
             if (!profile.isActive) {
                 firebaseAuth.signOut()
                 return Result.failure(Exception("Your account is deactivated. Please contact the Owner."))
+            }
+
+            val companyStatus = checkCompanyStatus(profile.effectiveCompanyCode)
+            if (companyStatus.isFailure) {
+                firebaseAuth.signOut()
+                return Result.failure(companyStatus.exceptionOrNull() ?: Exception("Company is pending or inactive."))
             }
 
             // Silently sync verified recovery email if Owner completed email verification
@@ -220,6 +295,12 @@ class AppRepository(context: Context) {
             if (!user.isActive) {
                 firebaseAuth.signOut()
                 return Result.failure(Exception("Your account is deactivated. Please contact the Owner."))
+            }
+
+            val companyStatus = checkCompanyStatus(user.effectiveCompanyCode)
+            if (companyStatus.isFailure) {
+                firebaseAuth.signOut()
+                return Result.failure(companyStatus.exceptionOrNull() ?: Exception("Company is pending or inactive."))
             }
 
             if (AuthUtils.isOwnerRole(user.role)) {
@@ -273,12 +354,14 @@ class AppRepository(context: Context) {
     }
 
     suspend fun registerFirstOwner(
+        companyName: String,
+        companyCodeInput: String,
         userName: String,
         mobileNumber: String,
         loginIdInput: String,
         recoveryEmailInput: String,
         password: String
-    ): Result<User> {
+    ): Result<CompanyRegistrationResult> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         val db = firestore ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
 
@@ -286,30 +369,48 @@ class AppRepository(context: Context) {
             return Result.failure(Exception("No internet connection. Please check your network and try again."))
         }
 
+        val cleanCompanyName = companyName.trim()
+        if (cleanCompanyName.isBlank()) {
+            return Result.failure(IllegalArgumentException("Company Name is required."))
+        }
+        if (cleanCompanyName.length > 80) {
+            return Result.failure(IllegalArgumentException("Company Name must be 80 characters or fewer."))
+        }
+
+        val companyCodeError = AuthUtils.validateCompanyCode(companyCodeInput, required = true, allowDefault = false)
+        if (companyCodeError != null) {
+            return Result.failure(IllegalArgumentException(companyCodeError))
+        }
+
         val emailError = AuthUtils.validateRealEmail(recoveryEmailInput)
         if (emailError != null) {
             return Result.failure(IllegalArgumentException(emailError))
         }
 
+        val normalizedCompanyCode = AuthUtils.normalizeCompanyCode(companyCodeInput)
         val normalizedLoginId = AuthUtils.normalizeLoginId(loginIdInput)
         val realEmail = recoveryEmailInput.trim().lowercase()
 
         var createdAuthUser: FirebaseUser? = null
         return try {
-            val setupSnap = db.collection(COLLECTION_APP_CONFIG).document(DOC_SETUP).get().awaitResult()
-            if (setupSnap.exists() && setupSnap.getBoolean("ownerExists") == true) {
-                return Result.failure(Exception("An Owner account already exists. Please sign in instead."))
-            }
-
             // Create the Owner Auth account directly with their real email so password resets work on Spark plan
             val authResult = firebaseAuth.createUserWithEmailAndPassword(realEmail, password).awaitResult()
             createdAuthUser = authResult.user
                 ?: return Result.failure(Exception("Could not create Owner account."))
 
             val uid = createdAuthUser.uid
-            val schoolId = "SCH-" + UUID.randomUUID().toString().take(6).uppercase()
+            val schoolId = "SCH-" + UUID.randomUUID().toString().take(8).uppercase()
             val ownerId = "OWN-" + UUID.randomUUID().toString().take(6).uppercase()
             val now = System.currentTimeMillis()
+
+            val companyData = hashMapOf<String, Any>(
+                "companyCode" to normalizedCompanyCode,
+                "name" to cleanCompanyName,
+                "ownerUid" to uid,
+                "schoolId" to schoolId,
+                "isActive" to false, // Pending platform admin activation in Firebase Console
+                "createdAt" to FieldValue.serverTimestamp()
+            )
 
             val userData = hashMapOf<String, Any>(
                 "userName" to userName.trim(),
@@ -320,53 +421,61 @@ class AppRepository(context: Context) {
                 "recoveryEmailVerified" to false,
                 "role" to User.ROLE_OWNER,
                 "isActive" to true,
+                "companyCode" to normalizedCompanyCode,
                 "schoolId" to schoolId,
                 "ownerId" to ownerId,
                 "createdAt" to now,
                 "serverCreatedAt" to FieldValue.serverTimestamp()
             )
 
-            val setupData = hashMapOf<String, Any>(
-                "ownerExists" to true,
-                "schoolId" to schoolId,
-                "ownerUid" to uid,
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-
-            val setupRef = db.collection(COLLECTION_APP_CONFIG).document(DOC_SETUP)
+            val companyRef = db.collection(COLLECTION_COMPANIES).document(normalizedCompanyCode)
             val userRef = db.collection(COLLECTION_USERS).document(uid)
 
+            // Do NOT read or write app_config/setup: it is locked so default setup cannot be re-run
+            // and never blocks new companies from registering.
             db.runTransaction { transaction ->
-                val currentSetup = transaction.get(setupRef)
-                if (currentSetup.exists() && currentSetup.getBoolean("ownerExists") == true) {
-                    throw IllegalStateException("An Owner account already exists. Please sign in instead.")
+                val currentCompany = transaction.get(companyRef)
+                if (currentCompany.exists()) {
+                    throw IllegalStateException("Company Code '$normalizedCompanyCode' is already taken. Please choose another.")
                 }
+                transaction.set(companyRef, companyData)
                 transaction.set(userRef, userData)
-                transaction.set(setupRef, setupData)
             }.awaitResult()
 
-            // Best-effort verification email (do not roll back account if rate-limited)
+            // Best-effort verification email (do not roll back registration if rate-limited)
             try {
                 createdAuthUser.sendEmailVerification().awaitResult()
             } catch (_: Exception) {
             }
 
-            Result.success(
-                User(
-                    id = uid,
-                    userName = userName.trim(),
-                    mobileNumber = mobileNumber.trim(),
-                    loginId = normalizedLoginId,
-                    email = realEmail,
-                    role = User.ROLE_OWNER,
-                    isActive = true,
-                    schoolId = schoolId,
-                    ownerId = ownerId,
-                    createdAt = now,
-                    recoveryEmail = realEmail,
-                    recoveryEmailVerified = false
-                )
+            // Sign out immediately because new companies start pending (isActive: false)
+            firebaseAuth.signOut()
+
+            val company = Company(
+                id = normalizedCompanyCode,
+                companyCode = normalizedCompanyCode,
+                name = cleanCompanyName,
+                ownerUid = uid,
+                schoolId = schoolId,
+                isActive = false,
+                createdAt = now
             )
+            val owner = User(
+                id = uid,
+                userName = userName.trim(),
+                mobileNumber = mobileNumber.trim(),
+                loginId = normalizedLoginId,
+                email = realEmail,
+                role = User.ROLE_OWNER,
+                isActive = true,
+                schoolId = schoolId,
+                companyCode = normalizedCompanyCode,
+                ownerId = ownerId,
+                createdAt = now,
+                recoveryEmail = realEmail,
+                recoveryEmailVerified = false
+            )
+            Result.success(CompanyRegistrationResult(company = company, owner = owner))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -377,7 +486,12 @@ class AppRepository(context: Context) {
                     firebaseAuth.signOut()
                 }
             }
-            Result.failure(Exception(AuthUtils.mapAuthError(e)))
+            val message = if (e is FirebaseFirestoreException && e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                "Could not register Company Code '$normalizedCompanyCode'. If the code is already taken, try another; otherwise verify the updated Firestore rules are deployed. (${AuthUtils.mapAuthError(e)})"
+            } else {
+                AuthUtils.mapAuthError(e)
+            }
+            Result.failure(Exception(message))
         }
     }
 
@@ -509,13 +623,16 @@ class AppRepository(context: Context) {
      * Neutral password reset trigger. NEVER reads Firestore and NEVER reveals
      * whether an account exists or what email is registered.
      */
-    suspend fun sendPasswordReset(loginIdOrEmailInput: String): Result<Unit> {
+    suspend fun sendPasswordReset(
+        loginIdOrEmailInput: String,
+        companyCodeInput: String = ""
+    ): Result<Unit> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(getInitErrorMessage()))
         if (!AuthUtils.isOnline(appContext)) {
             return Result.failure(Exception("Network error: No internet connection [NETWORK_ERROR]. Please check your network and try again."))
         }
 
-        val email = AuthUtils.loginIdToEmail(loginIdOrEmailInput)
+        val email = AuthUtils.loginIdToEmail(loginIdOrEmailInput, companyCodeInput)
         return try {
             firebaseAuth.sendPasswordResetEmail(email).awaitResult()
             Result.success(Unit)
@@ -548,6 +665,7 @@ class AppRepository(context: Context) {
      */
     suspend fun createOperatorAccount(
         ownerSchoolId: String,
+        ownerCompanyCode: String,
         userName: String,
         mobileNumber: String,
         loginIdInput: String,
@@ -569,8 +687,9 @@ class AppRepository(context: Context) {
             return Result.failure(Exception("No internet connection. Creating an Operator requires internet access."))
         }
 
+        val companyCode = AuthUtils.effectiveCompanyCode(ownerCompanyCode)
         val normalizedLoginId = AuthUtils.normalizeLoginId(loginIdInput)
-        val email = AuthUtils.loginIdToEmail(normalizedLoginId)
+        val email = AuthUtils.loginIdToEmail(normalizedLoginId, companyCode)
 
         val secondaryAuth = try {
             getOrCreateSecondaryAuth()
@@ -594,6 +713,7 @@ class AppRepository(context: Context) {
                 "role" to User.ROLE_OPERATOR,
                 "isActive" to isActive,
                 "mustChangePassword" to mustChangePassword,
+                "companyCode" to companyCode,
                 "schoolId" to ownerSchoolId,
                 "createdAt" to now,
                 "serverCreatedAt" to FieldValue.serverTimestamp()
@@ -614,6 +734,7 @@ class AppRepository(context: Context) {
                     role = User.ROLE_OPERATOR,
                     isActive = isActive,
                     schoolId = ownerSchoolId,
+                    companyCode = companyCode,
                     employeeId = employeeId?.trim()?.takeIf { it.isNotEmpty() },
                     createdAt = now,
                     mustChangePassword = mustChangePassword
@@ -678,7 +799,8 @@ class AppRepository(context: Context) {
             return Result.failure(IllegalArgumentException("Please choose a different Login ID from '$oldLoginId'."))
         }
 
-        val newEmail = AuthUtils.loginIdToEmail(normalizedNewLoginId)
+        val companyCode = owner.effectiveCompanyCode
+        val newEmail = AuthUtils.loginIdToEmail(normalizedNewLoginId, companyCode)
         val tempPassword = AuthUtils.generateTempPassword(10)
 
         val secondaryAuth = try {
@@ -705,6 +827,7 @@ class AppRepository(context: Context) {
                 "isActive" to true,
                 "mustChangePassword" to true,
                 "previousAccountUid" to oldOperator.id,
+                "companyCode" to companyCode,
                 "schoolId" to owner.schoolId,
                 "createdAt" to now,
                 "serverCreatedAt" to FieldValue.serverTimestamp()
@@ -723,6 +846,7 @@ class AppRepository(context: Context) {
             val auditPayload = AuditLog(
                 id = logRef.id,
                 schoolId = owner.schoolId,
+                companyCode = companyCode,
                 entryId = "ACCESS_RESET",
                 editedBy = owner.userName.ifBlank { owner.loginId },
                 editedByUid = owner.id,
@@ -748,6 +872,7 @@ class AppRepository(context: Context) {
                 role = User.ROLE_OPERATOR,
                 isActive = true,
                 schoolId = owner.schoolId,
+                companyCode = companyCode,
                 employeeId = oldOperator.employeeId?.trim()?.takeIf { it.isNotEmpty() },
                 createdAt = now,
                 mustChangePassword = true,
@@ -853,12 +978,17 @@ class AppRepository(context: Context) {
         }
     }
 
-    fun observeUsers(schoolId: String): Flow<List<User>> {
+    fun observeUsers(
+        schoolId: String,
+        companyCode: String = CompanyDefaults.DEFAULT_COMPANY_CODE
+    ): Flow<List<User>> {
         val db = firestore ?: return emptyFlow()
         if (schoolId.isBlank()) return emptyFlow()
+        val normalizedCompany = AuthUtils.effectiveCompanyCode(companyCode)
         return callbackFlow {
             val registration: ListenerRegistration = db.collection(COLLECTION_USERS)
                 .whereEqualTo("schoolId", schoolId)
+                .whereEqualTo("companyCode", normalizedCompany)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         close(error)
@@ -880,12 +1010,17 @@ class AppRepository(context: Context) {
         }
     }
 
-    fun observeBuses(schoolId: String): Flow<List<Bus>> {
+    fun observeBuses(
+        schoolId: String,
+        companyCode: String = CompanyDefaults.DEFAULT_COMPANY_CODE
+    ): Flow<List<Bus>> {
         val db = firestore ?: return emptyFlow()
         if (schoolId.isBlank()) return emptyFlow()
+        val normalizedCompany = AuthUtils.effectiveCompanyCode(companyCode)
         return callbackFlow {
             val registration = db.collection(COLLECTION_BUSES)
                 .whereEqualTo("schoolId", schoolId)
+                .whereEqualTo("companyCode", normalizedCompany)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         close(error)
@@ -901,16 +1036,24 @@ class AppRepository(context: Context) {
         }
     }
 
-    fun observeActiveBuses(schoolId: String): Flow<List<Bus>> {
-        return observeBuses(schoolId).map { list -> list.filter { it.isActive } }
+    fun observeActiveBuses(
+        schoolId: String,
+        companyCode: String = CompanyDefaults.DEFAULT_COMPANY_CODE
+    ): Flow<List<Bus>> {
+        return observeBuses(schoolId, companyCode).map { list -> list.filter { it.isActive } }
     }
 
-    fun observeEntries(schoolId: String): Flow<List<DieselEntry>> {
+    fun observeEntries(
+        schoolId: String,
+        companyCode: String = CompanyDefaults.DEFAULT_COMPANY_CODE
+    ): Flow<List<DieselEntry>> {
         val db = firestore ?: return emptyFlow()
         if (schoolId.isBlank()) return emptyFlow()
+        val normalizedCompany = AuthUtils.effectiveCompanyCode(companyCode)
         return callbackFlow {
             val registration = db.collection(COLLECTION_ENTRIES)
                 .whereEqualTo("schoolId", schoolId)
+                .whereEqualTo("companyCode", normalizedCompany)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         close(error)
@@ -927,12 +1070,17 @@ class AppRepository(context: Context) {
         }
     }
 
-    fun observeAuditLogs(schoolId: String): Flow<List<AuditLog>> {
+    fun observeAuditLogs(
+        schoolId: String,
+        companyCode: String = CompanyDefaults.DEFAULT_COMPANY_CODE
+    ): Flow<List<AuditLog>> {
         val db = firestore ?: return emptyFlow()
         if (schoolId.isBlank()) return emptyFlow()
+        val normalizedCompany = AuthUtils.effectiveCompanyCode(companyCode)
         return callbackFlow {
             val registration = db.collection(COLLECTION_AUDIT_LOGS)
                 .whereEqualTo("schoolId", schoolId)
+                .whereEqualTo("companyCode", normalizedCompany)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         close(error)
@@ -1074,12 +1222,17 @@ class AppRepository(context: Context) {
     }
 
     // --- Custom Fuel Types ---
-    fun observeCustomFuelTypes(schoolId: String): Flow<List<CustomFuelType>> {
+    fun observeCustomFuelTypes(
+        schoolId: String,
+        companyCode: String = CompanyDefaults.DEFAULT_COMPANY_CODE
+    ): Flow<List<CustomFuelType>> {
         val db = firestore ?: return emptyFlow()
         if (schoolId.isBlank()) return emptyFlow()
+        val normalizedCompany = AuthUtils.effectiveCompanyCode(companyCode)
         return callbackFlow {
             val registration = db.collection(COLLECTION_FUEL_TYPES)
                 .whereEqualTo("schoolId", schoolId)
+                .whereEqualTo("companyCode", normalizedCompany)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         close(error)
@@ -1124,6 +1277,23 @@ class AppRepository(context: Context) {
     }
 
     // --- Safe Document Mappers ---
+    private fun DocumentSnapshot.effectiveDocCompanyCode(): String {
+        return getString("companyCode")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: CompanyDefaults.DEFAULT_COMPANY_CODE
+    }
+
+    private fun DocumentSnapshot.toCompany(): Company = Company(
+        id = id,
+        companyCode = getString("companyCode")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: id,
+        name = getString("name") ?: "",
+        ownerUid = getString("ownerUid") ?: "",
+        schoolId = getString("schoolId") ?: "",
+        isActive = getBoolean("isActive") ?: false,
+        createdAt = getTimestamp("createdAt")?.toDate()?.time
+            ?: (get("createdAt") as? Number)?.toLong()
+            ?: 0L
+    )
+
     private fun DocumentSnapshot.toUser(): User {
         val rawEmail = getString("email") ?: ""
         val rawLoginId = getString("loginId") ?: AuthUtils.emailToLoginId(rawEmail)
@@ -1136,6 +1306,7 @@ class AppRepository(context: Context) {
             role = getString("role") ?: User.ROLE_OPERATOR,
             isActive = getBoolean("isActive") ?: getBoolean("active") ?: true,
             schoolId = getString("schoolId") ?: "",
+            companyCode = effectiveDocCompanyCode(),
             ownerId = getString("ownerId"),
             employeeId = getString("employeeId"),
             createdAt = (get("createdAt") as? Number)?.toLong() ?: 0L,
@@ -1152,6 +1323,7 @@ class AppRepository(context: Context) {
     private fun DocumentSnapshot.toBus(): Bus = Bus(
         id = id,
         schoolId = getString("schoolId") ?: "",
+        companyCode = effectiveDocCompanyCode(),
         busNumber = getString("busNumber") ?: "",
         registrationNumber = getString("registrationNumber") ?: "",
         route = getString("route") ?: "",
@@ -1168,6 +1340,7 @@ class AppRepository(context: Context) {
         return DieselEntry(
             id = id,
             schoolId = getString("schoolId") ?: "",
+            companyCode = effectiveDocCompanyCode(),
             entryDate = getString("entryDate") ?: "",
             entryTime = getString("entryTime") ?: "",
             timestamp = (get("timestamp") as? Number)?.toLong() ?: 0L,
@@ -1193,6 +1366,7 @@ class AppRepository(context: Context) {
     private fun DocumentSnapshot.toCustomFuelType(): CustomFuelType = CustomFuelType(
         id = id,
         schoolId = getString("schoolId") ?: "",
+        companyCode = effectiveDocCompanyCode(),
         name = getString("name") ?: "",
         unit = FuelTypeCatalog.normalizeUnit(getString("unit")),
         createdByUid = getString("createdByUid") ?: "",
@@ -1202,6 +1376,7 @@ class AppRepository(context: Context) {
     private fun DocumentSnapshot.toAuditLog(): AuditLog = AuditLog(
         id = id,
         schoolId = getString("schoolId") ?: "",
+        companyCode = effectiveDocCompanyCode(),
         entryId = getString("entryId") ?: "",
         editedBy = getString("editedBy") ?: "",
         editedByUid = getString("editedByUid") ?: "",
@@ -1214,6 +1389,7 @@ class AppRepository(context: Context) {
 
     private fun Bus.toMap(): Map<String, Any> = hashMapOf(
         "schoolId" to schoolId,
+        "companyCode" to effectiveCompanyCode,
         "busNumber" to busNumber.trim(),
         "registrationNumber" to registrationNumber.trim(),
         "route" to route.trim(),
@@ -1226,6 +1402,7 @@ class AppRepository(context: Context) {
     private fun DieselEntry.toMap(): Map<String, Any> {
         val map = hashMapOf<String, Any>(
             "schoolId" to schoolId,
+            "companyCode" to effectiveCompanyCode,
             "entryDate" to entryDate,
             "entryTime" to entryTime,
             "timestamp" to timestamp,
@@ -1255,6 +1432,7 @@ class AppRepository(context: Context) {
 
     private fun CustomFuelType.toMap(): Map<String, Any> = hashMapOf(
         "schoolId" to schoolId,
+        "companyCode" to effectiveCompanyCode,
         "name" to name.trim(),
         "unit" to FuelTypeCatalog.normalizeUnit(unit),
         "createdByUid" to createdByUid,
@@ -1263,6 +1441,7 @@ class AppRepository(context: Context) {
 
     private fun AuditLog.toMap(): Map<String, Any> = hashMapOf(
         "schoolId" to schoolId,
+        "companyCode" to effectiveCompanyCode,
         "entryId" to entryId,
         "editedBy" to editedBy,
         "editedByUid" to editedByUid,
@@ -1279,6 +1458,7 @@ class AppRepository(context: Context) {
 
         const val COLLECTION_APP_CONFIG = "app_config"
         const val DOC_SETUP = "setup"
+        const val COLLECTION_COMPANIES = "companies"
         const val COLLECTION_USERS = "users"
         const val COLLECTION_BUSES = "buses"
         const val COLLECTION_ENTRIES = "diesel_entries"

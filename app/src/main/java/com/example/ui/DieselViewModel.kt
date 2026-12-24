@@ -32,6 +32,9 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
     private val _currentUser = MutableStateFlow<User?>(null)
     val currentUser: StateFlow<User?> = _currentUser.asStateFlow()
 
+    private val _currentCompany = MutableStateFlow<Company?>(null)
+    val currentCompany: StateFlow<Company?> = _currentCompany.asStateFlow()
+
     private val _authError = MutableStateFlow<String?>(null)
     val authError: StateFlow<String?> = _authError.asStateFlow()
 
@@ -127,7 +130,27 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         _isUsersLoaded.value = false
 
         val schoolId = user.schoolId
+        val companyCode = user.effectiveCompanyCode
         val isOwner = AuthUtils.isOwnerRole(user.role)
+
+        // Watch company status live so marking a company inactive in Firebase Console signs out active users immediately
+        listenerJobs += viewModelScope.launch {
+            repository.observeCompany(companyCode)
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    _syncError.value = AuthUtils.mapAuthError(e)
+                }
+                .collect { company ->
+                    if (company != null && !company.isActive) {
+                        val label = company.name.ifBlank { company.companyCode }
+                        performLocalSignOut("Your company ('$label') is pending approval or has been deactivated. Please contact the platform administrator.")
+                    } else if (company == null && companyCode != CompanyDefaults.DEFAULT_COMPANY_CODE) {
+                        performLocalSignOut("Your company ('$companyCode') is not active or was removed. Please contact the platform administrator.")
+                    } else {
+                        _currentCompany.value = company
+                    }
+                }
+        }
 
         // Watch own profile so deactivation/deletion on another device kicks user out live
         listenerJobs += viewModelScope.launch {
@@ -164,7 +187,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
         // Buses synced for both Owner and Operator (Operator needs bus list for fuel entry dropdown)
         listenerJobs += viewModelScope.launch {
-            repository.observeBuses(schoolId)
+            repository.observeBuses(schoolId, companyCode)
                 .catch { e ->
                     if (e is CancellationException) throw e
                     _syncError.value = AuthUtils.mapAuthError(e)
@@ -174,7 +197,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
         // Fuel entries synced in real time for both Owner and Operator
         listenerJobs += viewModelScope.launch {
-            repository.observeEntries(schoolId)
+            repository.observeEntries(schoolId, companyCode)
                 .catch { e ->
                     if (e is CancellationException) throw e
                     _syncError.value = AuthUtils.mapAuthError(e)
@@ -184,7 +207,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
         // Custom fuel types synced for both Owner and Operator dropdowns
         listenerJobs += viewModelScope.launch {
-            repository.observeCustomFuelTypes(schoolId)
+            repository.observeCustomFuelTypes(schoolId, companyCode)
                 .catch { e ->
                     if (e is CancellationException) throw e
                     _syncError.value = AuthUtils.mapAuthError(e)
@@ -195,7 +218,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         // Only Owner can read all school users and audit logs
         if (isOwner) {
             listenerJobs += viewModelScope.launch {
-                repository.observeUsers(schoolId)
+                repository.observeUsers(schoolId, companyCode)
                     .catch { e ->
                         if (e is CancellationException) throw e
                         _syncError.value = AuthUtils.mapAuthError(e)
@@ -208,7 +231,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             }
 
             listenerJobs += viewModelScope.launch {
-                repository.observeAuditLogs(schoolId)
+                repository.observeAuditLogs(schoolId, companyCode)
                     .catch { e ->
                         if (e is CancellationException) throw e
                         _syncError.value = AuthUtils.mapAuthError(e)
@@ -231,6 +254,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         cancelListeners()
         repository.signOut()
         _currentUser.value = null
+        _currentCompany.value = null
         _buses.value = emptyList()
         _users.value = emptyList()
         _entries.value = emptyList()
@@ -242,7 +266,20 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
     }
 
     // --- Authentication ---
-    fun login(loginId: String, password: String, onSuccess: () -> Unit) {
+    fun login(
+        loginId: String,
+        password: String,
+        companyCode: String = "",
+        onSuccess: () -> Unit
+    ) {
+        val cleanCompany = AuthUtils.normalizeCompanyCode(companyCode)
+        if (!loginId.contains("@") && cleanCompany.isNotEmpty() && cleanCompany != CompanyDefaults.DEFAULT_COMPANY_CODE) {
+            val companyError = AuthUtils.validateCompanyCode(cleanCompany, required = false, allowDefault = true)
+            if (companyError != null) {
+                _authError.value = companyError
+                return
+            }
+        }
         val idError = AuthUtils.validateLoginId(loginId)
         if (idError != null) {
             _authError.value = idError
@@ -256,7 +293,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         viewModelScope.launch {
             _isLoading.value = true
             _authError.value = null
-            val result = repository.signIn(loginId, password)
+            val result = repository.signIn(loginId, password, cleanCompany)
             _isLoading.value = false
 
             result.onSuccess { user ->
@@ -282,16 +319,31 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         _syncError.value = null
     }
 
-    // --- First-Time Owner Setup ---
+    // --- New Company & Owner Registration ---
     fun registerOwner(
+        companyName: String,
+        companyCode: String,
         userName: String,
         mobileNumber: String,
         loginId: String,
         recoveryEmail: String,
         password: String,
-        onSuccess: () -> Unit,
+        onSuccess: (CompanyRegistrationResult) -> Unit,
         onError: (String) -> Unit
     ) {
+        if (companyName.isBlank()) {
+            onError("Company Name is required.")
+            return
+        }
+        if (companyName.trim().length > 80) {
+            onError("Company Name must be 80 characters or fewer.")
+            return
+        }
+        val companyCodeError = AuthUtils.validateCompanyCode(companyCode, required = true, allowDefault = false)
+        if (companyCodeError != null) {
+            onError(companyCodeError)
+            return
+        }
         val idError = AuthUtils.validateOperatorLoginId(loginId)
         if (idError != null) {
             onError(idError)
@@ -310,6 +362,8 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         viewModelScope.launch {
             _isLoading.value = true
             val result = repository.registerFirstOwner(
+                companyName = companyName,
+                companyCodeInput = companyCode,
                 userName = userName,
                 mobileNumber = mobileNumber,
                 loginIdInput = loginId,
@@ -318,14 +372,14 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             )
             _isLoading.value = false
 
-            result.onSuccess { owner ->
-                _currentUser.value = owner
-                _setupStatus.value = SetupStatus.Ready
+            result.onSuccess { registration ->
+                // New companies start pending (isActive: false); repository signs out immediately.
+                _currentUser.value = null
+                _currentCompany.value = null
                 _authError.value = null
-                attachListeners(owner)
-                onSuccess()
+                onSuccess(registration)
             }.onFailure { err ->
-                val message = err.message ?: "Failed to create Owner account."
+                val message = err.message ?: "Failed to register company and Owner account."
                 _authError.value = message
                 onError(message)
             }
@@ -337,6 +391,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
     fun sendPasswordReset(
         loginIdOrEmail: String,
+        companyCode: String = "",
         onNeutralSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -353,7 +408,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
         viewModelScope.launch {
             _isLoading.value = true
-            val result = repository.sendPasswordReset(trimmed)
+            val result = repository.sendPasswordReset(trimmed, companyCode)
             _isLoading.value = false
 
             result.onSuccess { onNeutralSuccess() }
@@ -446,6 +501,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             _isLoading.value = true
             val result = repository.createOperatorAccount(
                 ownerSchoolId = owner.schoolId,
+                ownerCompanyCode = owner.effectiveCompanyCode,
                 userName = userName,
                 mobileNumber = mobileNumber,
                 loginIdInput = loginId,
@@ -542,7 +598,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             return
         }
         viewModelScope.launch {
-            val result = repository.insertBus(bus, owner.schoolId)
+            val result = repository.insertBus(bus.copy(companyCode = owner.effectiveCompanyCode), owner.schoolId)
             result.onFailure { _syncError.value = it.message }
         }
     }
@@ -610,6 +666,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
             val result = repository.insertCustomFuelType(
                 CustomFuelType(
                     schoolId = owner.schoolId,
+                    companyCode = owner.effectiveCompanyCode,
                     name = cleanName,
                     unit = cleanUnit,
                     createdByUid = owner.id,
@@ -695,6 +752,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
         val entry = DieselEntry(
             schoolId = user.schoolId,
+            companyCode = user.effectiveCompanyCode,
             entryDate = entryDate,
             entryTime = entryTime,
             timestamp = System.currentTimeMillis(),
@@ -751,6 +809,7 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
         val auditLog = AuditLog(
             schoolId = user.schoolId,
+            companyCode = user.effectiveCompanyCode,
             entryId = original.id,
             editedBy = user.userName.ifBlank { user.loginId },
             editedByUid = user.id,
@@ -765,7 +824,8 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
         if (logRes.isFailure) return logRes.exceptionOrNull()?.message
 
         val normalizedUpdated = updated.copy(
-            schoolId = user.schoolId,
+            schoolId = original.schoolId.ifBlank { user.schoolId },
+            companyCode = original.effectiveCompanyCode,
             fuelType = updFuel,
             fuelUnit = updUnit
         )
@@ -782,12 +842,17 @@ class DieselViewModel(private val repository: AppRepository) : ViewModel() {
 
         val entryFuel = entry.effectiveFuelType
         val entryUnit = entry.effectiveUnit(_customFuelTypes.value)
-        val updated = entry.copy(isSoftDeleted = true, schoolId = user.schoolId)
+        val updated = entry.copy(
+            isSoftDeleted = true,
+            schoolId = entry.schoolId.ifBlank { user.schoolId },
+            companyCode = entry.effectiveCompanyCode
+        )
         val prevSummary = "ACTIVE - Bill: ${entry.billNumber}, Bus: ${entry.busNumber}, Odo: ${entry.odometerReading} KM, $entryFuel: ${entry.dieselFilled} $entryUnit"
         val newSummary = "SOFT DELETED"
 
         val auditLog = AuditLog(
             schoolId = user.schoolId,
+            companyCode = user.effectiveCompanyCode,
             entryId = entry.id,
             editedBy = user.userName.ifBlank { user.loginId },
             editedByUid = user.id,

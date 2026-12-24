@@ -45,8 +45,11 @@ fun ForgotPasswordDialog(
     initialInput: String,
     isLoading: Boolean,
     onDismiss: () -> Unit,
-    onSubmit: (String, onNeutralSent: () -> Unit, onError: (String) -> Unit) -> Unit
+    onSubmit: (String, onNeutralSent: () -> Unit, onError: (String) -> Unit) -> Unit,
+    initialCompanyCode: String = "",
+    onSubmitWithCompany: ((loginIdOrEmail: String, companyCode: String, onNeutralSent: () -> Unit, onError: (String) -> Unit) -> Unit)? = null
 ) {
+    var companyCode by remember { mutableStateOf(initialCompanyCode) }
     var input by remember { mutableStateOf(initialInput) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var sentMessage by remember { mutableStateOf<String?>(null) }
@@ -90,6 +93,20 @@ fun ForgotPasswordDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
+                        value = companyCode,
+                        onValueChange = {
+                            companyCode = it.lowercase()
+                            errorMsg = null
+                        },
+                        label = { Text("Company Code (blank for default)") },
+                        leadingIcon = { Icon(Icons.Filled.Business, contentDescription = null) },
+                        singleLine = true,
+                        enabled = !isLoading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("forgot_password_company_input")
+                    )
+                    OutlinedTextField(
                         value = input,
                         onValueChange = {
                             input = it
@@ -130,15 +147,15 @@ fun ForgotPasswordDialog(
                             errorMsg = err
                             return@Button
                         }
-                        onSubmit(
-                            trimmed,
-                            {
-                                sentMessage = "If this account exists, a reset link was sent to the registered email."
-                            },
-                            { msg ->
-                                errorMsg = msg
-                            }
-                        )
+                        val onNeutral = {
+                            sentMessage = "If this account exists, a reset link was sent to the registered email."
+                        }
+                        val onErr: (String) -> Unit = { msg -> errorMsg = msg }
+                        if (onSubmitWithCompany != null) {
+                            onSubmitWithCompany(trimmed, companyCode.trim(), onNeutral, onErr)
+                        } else {
+                            onSubmit(trimmed, onNeutral, onErr)
+                        }
                     },
                     enabled = !isLoading,
                     modifier = Modifier.testTag("forgot_password_send_button")
@@ -761,10 +778,12 @@ fun ResetOperatorConfirmDialog(
 @Composable
 fun OneTimeTempCredentialsDialog(
     result: OperatorResetResult,
-    onDone: () -> Unit
+    onDone: () -> Unit,
+    companyCode: String? = null
 ) {
     val context = LocalContext.current
     val loginId = result.newOperator.loginId
+    val resolvedCompanyCode = companyCode?.takeIf { it.isNotBlank() } ?: result.newOperator.effectiveCompanyCode
 
     AlertDialog(
         onDismissRequest = { /* Require explicit Done tap so Owner doesn't miss the one-time password */ },
@@ -791,6 +810,11 @@ fun OneTimeTempCredentialsDialog(
                 }
 
                 CredentialRow(
+                    label = "Company Code",
+                    value = if (resolvedCompanyCode == "default") "default (leave blank)" else resolvedCompanyCode,
+                    onCopy = { copyText(context, "Company Code", if (resolvedCompanyCode == "default") "" else resolvedCompanyCode) }
+                )
+                CredentialRow(
                     label = "New Login ID",
                     value = loginId,
                     onCopy = { copyText(context, "Login ID", loginId) }
@@ -802,7 +826,7 @@ fun OneTimeTempCredentialsDialog(
                 )
 
                 Text(
-                    text = "The Operator will be required to choose their own new password the first time they log in. Their old account is now inactive, and all previous fuel entries remain visible to you.",
+                    text = "Share the Company Code, New Login ID, and Temporary Password with the Operator. They must choose a new password on first login. Their old account is now inactive, and all previous fuel entries remain visible to you.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

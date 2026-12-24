@@ -20,14 +20,45 @@ import kotlin.coroutines.resumeWithException
 
 object AuthUtils {
     const val LOGIN_EMAIL_DOMAIN = "dieselmonitor.app"
+    const val COMPANY_LOGIN_SEPARATOR = "--"
     const val MIN_PASSWORD_LENGTH = 6
 
     private val LOGIN_ID_REGEX = Regex("^[a-z0-9._-]{3,32}$")
+    private val COMPANY_CODE_REGEX = Regex("^[a-z0-9][a-z0-9._-]{1,23}$")
     private val TEMP_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ"
     private val TEMP_LOWER = "abcdefghijkmnopqrstuvwxyz"
     private val TEMP_DIGITS = "23456789"
     private val TEMP_ALL = TEMP_UPPER + TEMP_LOWER + TEMP_DIGITS
     private val secureRandom = SecureRandom()
+
+    fun normalizeCompanyCode(input: String?): String {
+        return input?.trim()?.lowercase().orEmpty()
+    }
+
+    fun effectiveCompanyCode(raw: String?): String {
+        val normalized = normalizeCompanyCode(raw)
+        return normalized.ifEmpty { CompanyDefaults.DEFAULT_COMPANY_CODE }
+    }
+
+    fun validateCompanyCode(input: String?, required: Boolean = true, allowDefault: Boolean = false): String? {
+        val normalized = normalizeCompanyCode(input)
+        if (normalized.isEmpty()) {
+            return if (required) "Company Code is required." else null
+        }
+        if (normalized == CompanyDefaults.DEFAULT_COMPANY_CODE && !allowDefault) {
+            return "'default' is reserved for the existing company. Please choose another Company Code."
+        }
+        if (normalized.length < 2 || normalized.length > 24) {
+            return "Company Code must be 2 to 24 characters."
+        }
+        if (normalized.contains(COMPANY_LOGIN_SEPARATOR)) {
+            return "Company Code cannot contain '--'."
+        }
+        if (!COMPANY_CODE_REGEX.matches(normalized)) {
+            return "Use only letters, numbers, dots, underscores, or hyphens (start with a letter or number)."
+        }
+        return null
+    }
 
     fun normalizeLoginId(input: String): String {
         val trimmed = input.trim().lowercase()
@@ -43,19 +74,29 @@ object AuthUtils {
         return email.trim().lowercase().endsWith("@$LOGIN_EMAIL_DOMAIN")
     }
 
-    fun loginIdToEmail(input: String): String {
+    /**
+     * Converts a Login ID (plus optional Company Code) into the Firebase Auth email.
+     * - If input already contains '@', it is used directly (e.g. verified Owner real email).
+     * - Blank / "default" company keeps legacy `<loginId>@dieselmonitor.app` format untouched.
+     * - Any other company produces `<loginId>--<companyCode>@dieselmonitor.app`.
+     */
+    fun loginIdToEmail(input: String, companyCode: String? = null): String {
         val normalized = normalizeLoginId(input)
-        return if (normalized.contains("@")) {
-            normalized
-        } else {
+        if (normalized.contains("@")) {
+            return normalized
+        }
+        val cleanCompany = normalizeCompanyCode(companyCode)
+        return if (cleanCompany.isEmpty() || cleanCompany == CompanyDefaults.DEFAULT_COMPANY_CODE) {
             "$normalized@$LOGIN_EMAIL_DOMAIN"
+        } else {
+            "$normalized$COMPANY_LOGIN_SEPARATOR$cleanCompany@$LOGIN_EMAIL_DOMAIN"
         }
     }
 
     fun emailToLoginId(email: String): String {
         val lower = email.trim().lowercase()
         return if (lower.endsWith("@$LOGIN_EMAIL_DOMAIN")) {
-            lower.removeSuffix("@$LOGIN_EMAIL_DOMAIN")
+            lower.removeSuffix("@$LOGIN_EMAIL_DOMAIN").substringBefore(COMPANY_LOGIN_SEPARATOR)
         } else {
             lower
         }
@@ -72,6 +113,9 @@ object AuthUtils {
             }
         }
         if (normalized.length < 3) return "Login ID must be at least 3 characters."
+        if (normalized.contains(COMPANY_LOGIN_SEPARATOR)) {
+            return "Login ID cannot contain '--'."
+        }
         if (!LOGIN_ID_REGEX.matches(normalized)) {
             return "Use only letters, numbers, dots, underscores, or hyphens (no spaces)."
         }
@@ -85,6 +129,9 @@ object AuthUtils {
             return "Use a simple Login ID without '@' (e.g. op2)."
         }
         if (normalized.length < 3) return "Login ID must be at least 3 characters."
+        if (normalized.contains(COMPANY_LOGIN_SEPARATOR)) {
+            return "Login ID cannot contain '--'."
+        }
         if (!LOGIN_ID_REGEX.matches(normalized)) {
             return "Use only letters, numbers, dots, underscores, or hyphens (no spaces)."
         }

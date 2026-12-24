@@ -5,11 +5,36 @@ import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.PropertyName
 
+object CompanyDefaults {
+    const val DEFAULT_COMPANY_CODE = "default"
+    const val DEFAULT_COMPANY_NAME = "Default Company"
+}
+
+@Keep
+@IgnoreExtraProperties
+data class Company(
+    @DocumentId val id: String = "",
+    val companyCode: String = CompanyDefaults.DEFAULT_COMPANY_CODE,
+    val name: String = "",
+    val ownerUid: String = "",
+    val schoolId: String = "",
+    @get:PropertyName("isActive")
+    @PropertyName("isActive")
+    val isActive: Boolean = false,
+    val createdAt: Long = 0L
+)
+
+data class CompanyRegistrationResult(
+    val company: Company,
+    val owner: User
+)
+
 @Keep
 @IgnoreExtraProperties
 data class Bus(
     @DocumentId val id: String = "",
     val schoolId: String = "",
+    val companyCode: String? = null,
     val busNumber: String = "",
     val registrationNumber: String = "",
     val route: String = "",
@@ -19,7 +44,10 @@ data class Bus(
     @get:PropertyName("isActive")
     @PropertyName("isActive")
     val isActive: Boolean = true
-)
+) {
+    val effectiveCompanyCode: String
+        get() = AuthUtils.effectiveCompanyCode(companyCode)
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -34,6 +62,7 @@ data class User(
     @PropertyName("isActive")
     val isActive: Boolean = true,
     val schoolId: String = "",
+    val companyCode: String? = null,
     val ownerId: String? = null,
     val employeeId: String? = null,
     val createdAt: Long = 0L,
@@ -49,6 +78,9 @@ data class User(
     val replacedByUid: String? = null,
     val deactivatedAt: Long? = null
 ) {
+    val effectiveCompanyCode: String
+        get() = AuthUtils.effectiveCompanyCode(companyCode)
+
     companion object {
         const val ROLE_OWNER = "Owner"
         const val ROLE_OPERATOR = "Operator"
@@ -66,11 +98,15 @@ data class OperatorResetResult(
 data class CustomFuelType(
     @DocumentId val id: String = "",
     val schoolId: String = "",
+    val companyCode: String? = null,
     val name: String = "",
     val unit: String = FuelTypeCatalog.UNIT_LITRES,
     val createdByUid: String = "",
     val createdAt: Long = 0L
-)
+) {
+    val effectiveCompanyCode: String
+        get() = AuthUtils.effectiveCompanyCode(companyCode)
+}
 
 data class FuelTypeOption(
     val name: String,
@@ -161,6 +197,7 @@ object FuelTypeCatalog {
 data class DieselEntry(
     @DocumentId val id: String = "",
     val schoolId: String = "",
+    val companyCode: String? = null,
     val entryDate: String = "", // YYYY-MM-DD
     val entryTime: String = "", // HH:MM
     val timestamp: Long = 0L, // epoch millis
@@ -185,6 +222,9 @@ data class DieselEntry(
     val fuelType: String = FuelTypeCatalog.DEFAULT_FUEL_TYPE,
     val fuelUnit: String? = null
 ) {
+    val effectiveCompanyCode: String
+        get() = AuthUtils.effectiveCompanyCode(companyCode)
+
     val effectiveFuelType: String
         get() = FuelTypeCatalog.normalizeFuelType(fuelType)
 
@@ -198,6 +238,7 @@ data class DieselEntry(
 data class AuditLog(
     @DocumentId val id: String = "",
     val schoolId: String = "",
+    val companyCode: String? = null,
     val entryId: String = "",
     val editedBy: String = "",
     val editedByUid: String = "",
@@ -206,7 +247,10 @@ data class AuditLog(
     val previousValues: String = "",
     val newValues: String = "",
     val reason: String = ""
-)
+) {
+    val effectiveCompanyCode: String
+        get() = AuthUtils.effectiveCompanyCode(companyCode)
+}
 
 sealed class SetupStatus {
     object Checking : SetupStatus()
